@@ -12,7 +12,7 @@ Backup and device transfer exclude application state. The window blocks screensh
 
 The project pins JDK 17, Kotlin 2.0.21, Gradle 8.12.1 with the distribution SHA-256 checksum, Android Gradle Plugin 8.8.2, compile/target SDK 35, and build tools 35.0.0. Minimum Android version is API 26.
 
-The app builds without a checkout of [straps-messaging](https://github.com/ducharmemp/straps-messaging). The copies of `Codec.kt` and `Endpoint.kt` under `app/src/main/kotlin/straps/message/` come from `jvm/src/main/kotlin/straps/message/` at [f26b2cb3ba9d](https://github.com/ducharmemp/straps-messaging/tree/f26b2cb3ba9dbd7c71bbc6f3ab94b132d7fe3d74/jvm/src/main/kotlin/straps/message). When updating them, copy both files from the same upstream revision, update the link, and run the source checks below.
+The app owns its Kotlin codec and endpoint in `app/src/main/kotlin/straps/message/Codec.kt` and `Endpoint.kt`. The [protocol specification](https://github.com/ducharmemp/straps-messaging#message-protocol-v1) lives in `straps-messaging`. The app build does not require a checkout of that repository.
 
 From the `straps-messaging-android` repository root, use an Android SDK whose licenses you have accepted yourself:
 
