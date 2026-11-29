@@ -22,7 +22,6 @@ android {
     kotlinOptions { jvmTarget = '17' }
     packaging { resources.excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*'] }
 }
-kotlin { jvmToolchain(17) }
 dependencies {
     implementation 'com.nimbusds:nimbus-jose-jwt:10.10'
     implementation 'com.fasterxml.jackson.core:jackson-databind:2.18.2'
