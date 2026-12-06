@@ -107,8 +107,9 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val next = old.deepCopy(); next.remove("pending"); persist(next)
         return mid
     }
+    private fun savedMessage(item: ObjectNode): Message = objectField(item, "message").let { Message.parse(it, it.has("from")) }
     @Synchronized fun inbox(): List<InboxEntry> = current().get("inbox").map {
-        InboxEntry(StrictJson.string(it as ObjectNode, "mid"), Message.parse(objectField(it, "message")))
+        InboxEntry(StrictJson.string(it as ObjectNode, "mid"), savedMessage(it))
     }
     @Synchronized fun receive(): InboxEntry? {
         val old = current(); val pair = pairing()!!
@@ -180,7 +181,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val seen = mutableSetOf<String>()
         inbox.forEach { item ->
             require(item is ObjectNode); StrictJson.fields(item, setOf("mid", "message"))
-            require(seen.add(hex(StrictJson.string(item, "mid"), 32))); Message.parse(objectField(item, "message"))
+            require(seen.add(hex(StrictJson.string(item, "mid"), 32))); require(savedMessage(item).from == null || pair.role == "app")
         }
         if (node.has("pending")) {
             require(count.longValue() > 0)

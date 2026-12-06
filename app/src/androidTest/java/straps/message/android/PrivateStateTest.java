@@ -8,12 +8,26 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 public class PrivateStateTest extends Instrumentation {
-    @Override public void onCreate(Bundle arguments) { super.onCreate(arguments); start(); }
+    private String counterfactual;
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        counterfactual = arguments == null ? null : arguments.getString("counterfactual");
+        start();
+    }
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
+            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion").contains(counterfactual))
+                throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
             result.putString("result", "private state checks passed");
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                new ReplyKeyboardTest(this, counterfactual, result).run();
+                result.putString("reply", "reply keyboard checks passed");
+            } else {
+                if (counterfactual != null) fail("Keyboard counterfactual requires API 30+");
+                result.putString("reply", "skipped: keyboard measurements require API 30+");
+            }
             finish(android.app.Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             result.putString("failure", failure.toString());
@@ -22,8 +36,8 @@ public class PrivateStateTest extends Instrumentation {
     }
     private void testWrappingAndReload() throws Exception {
         File target = new File(getTargetContext().getNoBackupFilesDir(), "endpoint.bin");
-        assertFalse("Run only on a fresh disposable emulator", target.exists());
         WrappedState storage = new WrappedState(getTargetContext());
+        assertFalse("Run only on a fresh disposable emulator", storage.exists());
         byte[] secret = "private endpoint state".getBytes(StandardCharsets.UTF_8);
         try {
             storage.save(secret);

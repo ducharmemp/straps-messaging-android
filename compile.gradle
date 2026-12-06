@@ -7,6 +7,7 @@ sourceSets {
     test.java.srcDirs = ['app/src/androidTest/java']
     main.kotlin.srcDirs = ['app/src/main/kotlin']
     test.kotlin.srcDirs = ['checks/src/test/kotlin']
+    test.resources.srcDirs = ['checks/src/test/resources']
 }
 dependencies {
     compileOnly 'org.robolectric:android-all:15-robolectric-12650502'

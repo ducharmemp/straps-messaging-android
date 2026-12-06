@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowInsets.Type
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -40,6 +41,14 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            val padding = layout.paddingBottom
+            layout.setOnApplyWindowInsetsListener { view, insets ->
+                val safe = insets.getInsets(Type.systemBars() or Type.displayCutout() or Type.ime())
+                view.setPadding(padding + safe.left, padding + safe.top, padding + safe.right, padding + safe.bottom)
+                insets
+            }
+        }
         status = TextView(this).apply { text = "Opening private state" }
         layout.addView(status)
         importButton = button(layout, "Import pairing document") {
@@ -144,11 +153,12 @@ class MainActivity : Activity() {
             inbox.removeAllViews()
             pairing?.let { inbox.addView(TextView(this).apply { text = "${it.origin}\nPair ${it.pair}" }) }
             snapshot?.second.orEmpty().forEach { entry ->
-                inbox.addView(TextView(this).apply { text = "${entry.mid}\n${entry.message.text}"; setTextIsSelectable(true) })
+                val title = entry.message.from ?: "Untitled task"
+                inbox.addView(TextView(this).apply { text = "From: $title\n${entry.message.text}"; setTextIsSelectable(true) })
                 inbox.addView(Button(this).apply {
-                    text = "Reply to ${entry.mid}"
+                    text = "Reply"
                     setOnClickListener {
-                        if (!busy && !restartRequired) { replyTo = entry.mid; composer.hint = "Reply to ${entry.mid}"; composer.requestFocus() }
+                        if (!busy && !restartRequired) { replyTo = entry.mid; composer.hint = "Reply to $title"; composer.requestFocus() }
                     }
                 })
             }
