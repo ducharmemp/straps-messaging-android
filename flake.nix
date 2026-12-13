@@ -10,7 +10,7 @@
         config = { allowUnfree = true; android_sdk.accept_license = true; };
       };
       sdk = (pkgs.androidenv.composeAndroidPackages {
-        platformVersions = [ "34" "35" ];
+        platformVersions = [ "26" "34" "35" ];
         buildToolsVersions = [ "35.0.0" ];
         includeEmulator = true;
         includeSystemImages = true;

@@ -17,10 +17,13 @@ public class PrivateStateTest extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
-            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion").contains(counterfactual))
+            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState").contains(counterfactual))
                 throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
+            testStateMigration();
             result.putString("result", "private state checks passed");
+            new PairingTest(counterfactual, result).run();
+            if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 new ReplyKeyboardTest(this, counterfactual, result).run();
                 result.putString("reply", "reply keyboard checks passed");
@@ -34,6 +37,34 @@ public class PrivateStateTest extends Instrumentation {
             finish(android.app.Activity.RESULT_CANCELED, result);
         }
     }
+    private static org.json.JSONObject pairing(String digit) throws Exception {
+        String base = "0123456789abcdef0123456789abcdef";
+        java.util.function.Function<String, String> id = n -> base.replace("0", digit).replace("1", n);
+        return new org.json.JSONObject().put("v", 1).put("role", "app").put("origin", "https://relay.example").put("pair", id.apply("2"))
+                .put("send", new org.json.JSONObject().put("route", id.apply("3")).put("token", id.apply("4") + id.apply("4")).put("key", id.apply("5") + id.apply("5")))
+                .put("receive", new org.json.JSONObject().put("route", id.apply("6")).put("token", id.apply("7") + id.apply("7")).put("key", id.apply("8") + id.apply("8")));
+    }
+
+    private void testStateMigration() throws Exception {
+        final byte[][] stored = {new org.json.JSONObject().put("v", 1).put("reserved", 0).put("pairing", pairing("9")).put("inbox", new org.json.JSONArray())
+                .toString().getBytes(StandardCharsets.UTF_8)};
+        straps.message.EndpointStore store = new straps.message.EndpointStore() {
+            @Override public byte[] load() { return stored[0]; }
+            @Override public void save(byte[] state) { stored[0] = state; }
+        };
+        straps.message.EndpointClient client = new straps.message.EndpointClient(store);
+        client.addPair("Second", pairing("a").toString().getBytes(StandardCharsets.UTF_8), null, true);
+        client.close();
+        straps.message.EndpointClient reloaded = new straps.message.EndpointClient(store);
+        java.util.List<straps.message.PairEntry> entries = reloaded.pairs();
+        reloaded.close();
+        straps.message.PairEntry legacy = entries.get(0);
+        boolean migrated = entries.size() == 2 && legacy.getLabel().equals("Editor") && legacy.getConfirmed() && legacy.getPairing().getPair().equals(pairing("9").getString("pair"))
+                && new org.json.JSONObject(new String(stored[0], StandardCharsets.UTF_8)).getInt("v") == 2;
+        if ("pairingDeviceState".equals(counterfactual)) assertFalse("pairingDeviceState", migrated);
+        else assertTrue("pairingDeviceState", migrated);
+    }
+
     private void testWrappingAndReload() throws Exception {
         File target = new File(getTargetContext().getNoBackupFilesDir(), "endpoint.bin");
         WrappedState storage = new WrappedState(getTargetContext());

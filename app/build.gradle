@@ -21,10 +21,13 @@ android {
     }
     kotlinOptions { jvmTarget = '17' }
     packaging { resources.excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*'] }
+    sourceSets { androidTest.resources.srcDirs += ['../checks/src/test/resources'] }
 }
 dependencies {
     implementation 'com.nimbusds:nimbus-jose-jwt:10.10'
     implementation 'com.fasterxml.jackson.core:jackson-databind:2.18.2'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    implementation 'com.google.zxing:core:3.5.4'
     androidTestImplementation 'junit:junit:4.13.2'
     testImplementation 'junit:junit:4.13.2'
 }

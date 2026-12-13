@@ -45,14 +45,14 @@ final class ReplyKeyboardTest {
         this.result = result;
     }
 
-    private static JSONObject credentials(String digit) throws Exception {
-        String id = FIRST_MID.replace("0", digit);
-        return new JSONObject().put("route", id).put("token", id + id).put("key", id + id);
+    private static JSONObject credentials(String digit, String keyDigit) throws Exception {
+        String id = FIRST_MID.replace("0", digit), key = FIRST_MID.replace("0", keyDigit);
+        return new JSONObject().put("route", id).put("token", id + id).put("key", key + key);
     }
 
     private static byte[] state() throws Exception {
         JSONObject pairing = new JSONObject().put("v", 1).put("role", "app").put("origin", "https://127.0.0.1:1")
-                .put("pair", FIRST_MID).put("send", credentials("1")).put("receive", credentials("2"));
+                .put("pair", FIRST_MID).put("send", credentials("1", "3")).put("receive", credentials("2", "4"));
         JSONArray entries = new JSONArray();
         for (int i = 0; i < 20; i++) {
             JSONObject message = new JSONObject().put("text", "Disposable message " + i);
@@ -90,7 +90,11 @@ final class ReplyKeyboardTest {
             runner.getUiAutomation().waitForIdle(500, 10000);
             check("ime", ui(() -> imeVisible() && imeTop() < window().bottom));
             Rect keyboard = ui(() -> new Rect(window().left, imeTop(), window().right, window().bottom));
-            tap(keyboard);
+            for (int attempt = 0; attempt < 5 && ui(() -> composer.length() == 0); attempt++) {
+                tap(keyboard);
+                long until = SystemClock.uptimeMillis() + 2000;
+                while (SystemClock.uptimeMillis() < until && ui(() -> composer.length() == 0)) SystemClock.sleep(50);
+            }
             await("keyboard typed a character", () -> composer.length() > 0);
             check("input", ui(() -> composer.length() > 0));
             Rect editor = ui(() -> bounds(composer)), button = ui(() -> bounds(send));
@@ -102,10 +106,22 @@ final class ReplyKeyboardTest {
             await("hidden keyboard and restored inbox", () -> !imeVisible() && inbox.getHeight() == before);
             check("restored", ui(() -> during > 0 && during < before && inbox.getHeight() == before && clear(second, window().bottom)));
             result.putInt("restoredInboxHeight", ui(() -> inbox.getHeight()));
-            tap(ui(() -> bounds(send)));
+            result.putString("restoredGeometry", ui(() -> "send=" + bounds(send) + " enabled=" + send.isEnabled() + " window=" + window()
+                    + " systemBars=" + root.getRootWindowInsets().getInsets(WindowInsets.Type.systemBars()) + " decor=" + bounds(root)));
+            TextView status = ui(() -> (TextView) ((ViewGroup) composer.getParent()).getChildAt(0));
+            String idle = ui(() -> status.getText().toString());
+            int sendTaps = 0;
+            while (sendTaps < 5 && ui(() -> idle.contentEquals(status.getText()))) {
+                tap(ui(() -> bounds(send)));
+                sendTaps++;
+                long until = SystemClock.uptimeMillis() + 2000;
+                while (SystemClock.uptimeMillis() < until && ui(() -> idle.contentEquals(status.getText()))) SystemClock.sleep(50);
+            }
+            result.putInt("sendTaps", sendTaps);
             await("failed loopback submission", () -> find(root, TextView.class, "Operation failed (ConnectException); retry saved submission if needed") != null);
             JSONObject saved = new JSONObject(new String(new WrappedState(runner.getTargetContext()).load(), StandardCharsets.UTF_8));
-            JSONObject pending = saved.getJSONObject("pending"), pairing = saved.getJSONObject("pairing"), creds = pairing.getJSONObject("send");
+            JSONObject entry = saved.getJSONArray("pairs").getJSONObject(0);
+            JSONObject pending = entry.getJSONObject("pending"), pairing = entry.getJSONObject("pairing"), creds = pairing.getJSONObject("send");
             String envelope = pending.getString("envelope");
             straps.message.Context context = new straps.message.Context(pairing.getString("pair"), creds.getString("route"), pending.getString("mid"), "app-to-editor");
             straps.message.Message reply = straps.message.Codec.INSTANCE.decode(straps.message.Codec.INSTANCE.key(creds.getString("key")), context, envelope);
@@ -147,7 +163,7 @@ final class ReplyKeyboardTest {
     private void await(String description, Supplier<Boolean> ready) {
         long deadline = SystemClock.uptimeMillis() + 10000;
         while (!ui(ready)) {
-            if (SystemClock.uptimeMillis() >= deadline) fail("Timed out: " + description);
+            if (SystemClock.uptimeMillis() >= deadline) fail("Timed out: " + description + "; screen text: " + ui(() -> texts(root, new StringBuilder()).toString()));
             SystemClock.sleep(50);
         }
     }
@@ -166,6 +182,12 @@ final class ReplyKeyboardTest {
             finally { event.recycle(); }
         }
         runner.waitForIdleSync();
+    }
+
+    private static StringBuilder texts(View view, StringBuilder out) {
+        if (view instanceof TextView && !(view instanceof Button) && !((TextView) view).getText().toString().startsWith("From: ")) out.append('[').append(((TextView) view).getText()).append(']');
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) texts(((ViewGroup) view).getChildAt(i), out);
+        return out;
     }
 
     private static <T extends View> T find(View view, Class<T> type, String text) {

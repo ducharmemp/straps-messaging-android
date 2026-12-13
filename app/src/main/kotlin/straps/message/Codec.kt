@@ -46,6 +46,10 @@ object StrictJson {
     fun objectNode(): ObjectNode = mapper.createObjectNode()
     fun bytes(node: ObjectNode): ByteArray = utf8(mapper.writeValueAsString(node))
     fun line(node: ObjectNode): String = mapper.writeValueAsString(node)
+    fun text(node: JsonNode): String = mapper.writeValueAsString(node)
+    fun array(text: String): com.fasterxml.jackson.databind.node.ArrayNode = parse(utf8("{\"a\":$text}")).get("a").let {
+        require(it is com.fasterxml.jackson.databind.node.ArrayNode); it
+    }
 
     fun fields(node: ObjectNode, required: Set<String>, optional: Set<String> = emptySet()) {
         val actual = node.fieldNames().asSequence().toSet()

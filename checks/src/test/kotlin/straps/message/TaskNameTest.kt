@@ -96,7 +96,7 @@ class TaskNameTest {
             override fun getServerCertificates() = error("unused")
         } }
         open().use { endpoint ->
-            endpoint.importPair(StrictJson.bytes(pair.json()))
+            endpoint.addPair("Editor", StrictJson.bytes(pair.json()), null, true)
             endpoint.receive()
             next = sibling
             endpoint.receive()
@@ -106,7 +106,7 @@ class TaskNameTest {
         open().use { reopened ->
             val entries = reopened.inbox().map { it.mid to it.message.json() }
             checked("reopen", entries == listOf(ctx.mid to titled["payload"], siblingContext.mid to titled["payload"], context(legacy).mid to legacy["payload"]))
-            reopened.send(Message("reply", reopened.inbox()[1].mid))
+            reopened.send(pair.pair, Message("reply", reopened.inbox()[1].mid))
             val outgoing = Codec.decode(Codec.key(pair.send.key), Context(pair.pair, pair.send.route, sentMid, "app-to-editor"), submission.toString("US-ASCII"))
             checked("secondMid", outgoing.replyTo == siblingContext.mid && outgoing.from == null && outgoing.text == "reply")
         }

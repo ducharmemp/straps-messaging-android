@@ -25,7 +25,7 @@ class WrappedState(context: Context) {
     private fun key(create: Boolean): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        check(create && !exists()) { "State key unavailable; provision a fresh pair after clearing app data" }
+        check(create && !exists()) { "State key unavailable; clear app data, then pair each machine again" }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -37,7 +37,7 @@ class WrappedState(context: Context) {
     fun load(): ByteArray? {
         if (!exists()) {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            check(!store.containsAlias(alias)) { "State missing for existing key; provision a fresh pair after clearing app data" }
+            check(!store.containsAlias(alias)) { "State missing for existing key; clear app data, then pair each machine again" }
             return null
         }
         val bytes = file.openRead().use { it.readBytes() }
