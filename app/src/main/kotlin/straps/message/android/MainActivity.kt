@@ -2,6 +2,9 @@ package straps.message.android
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -32,6 +35,8 @@ class MainActivity : Activity() {
     companion object {
         private const val IMPORT = 1
         private const val SCAN = 2
+        private const val COPIED = "Check value copied. Paste it on the relay approval page."
+        private const val NO_BROWSER = "Check value copied, but no browser is available to open the relay approval page."
         private val worker = Executors.newSingleThreadExecutor()
         private val pairingWorker = Executors.newSingleThreadExecutor()
         private var client: EndpointClient? = null
@@ -222,11 +227,12 @@ class MainActivity : Activity() {
 
     private fun pairHeader(pair: PairEntry) {
         val routes = pair.routes
-        val check = routes?.let { "\nCheck value: ${PairingProtocol.approvalCheck(it)}" }.orEmpty()
-        inbox.addView(TextView(this).apply { text = "${pair.label}\n${pair.pairing.origin}\nPair ${pair.pairing.pair}$check" })
-        if (routes != null) inbox.addView(Button(this).apply {
+        val check = routes?.let { PairingProtocol.approvalCheck(it) }
+        val checkLine = check?.let { "\nCheck value: $it" }.orEmpty()
+        inbox.addView(TextView(this).apply { text = "${pair.label}\n${pair.pairing.origin}\nPair ${pair.pairing.pair}$checkLine"; setTextIsSelectable(true) })
+        if (routes != null && check != null) inbox.addView(Button(this).apply {
             text = "Approve on relay"
-            setOnClickListener { if (!busy && !restartRequired) approve(PairingProtocol.approvalLink(pair.pairing.origin, routes)) }
+            setOnClickListener { if (!busy && !restartRequired) approve(PairingProtocol.approvalLink(pair.pairing.origin, routes), check) }
         })
         inbox.addView(Button(this).apply {
             text = "Remove"
@@ -245,8 +251,11 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun approve(link: String): Boolean = try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))); true }
-        catch (_: android.content.ActivityNotFoundException) { status.text = "No browser is available to open the relay approval page"; false }
+    private fun approve(link: String, check: String): Boolean {
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Straps check value", check))
+        return try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))); status.text = COPIED; true }
+        catch (_: ActivityNotFoundException) { status.text = NO_BROWSER; false }
+    }
 
     private fun cancelSession(active: PairingSession) {
         active.cancel()
@@ -415,10 +424,10 @@ class MainActivity : Activity() {
             }
             is SessionState.Paired -> secure(AlertDialog.Builder(this)
                 .setTitle("Paired")
-                .setMessage("Paired with ${state.label}.\nCheck value: ${state.check}\n\nApprove pair ${state.pair} on the relay. Type the check value there when asked.")
+                .setMessage("Paired with ${state.label}.\nCheck value: ${state.check}\n\nApprove pair ${state.pair} on the relay. Select \"Approve on relay\" to copy the check value and open the relay approval page. Paste the value there when asked.")
                 .setCancelable(false)
                 .setPositiveButton("Approve on relay") { _, _ ->
-                    finishSession(if (approve(state.link)) "Paired with ${state.label}" else "Paired with ${state.label}. No browser is available to open the relay approval page")
+                    finishSession("Paired with ${state.label}. " + if (approve(state.link, state.check)) COPIED else NO_BROWSER)
                 }
                 .setNegativeButton("Later") { _, _ -> finishSession("Paired with ${state.label}") }
                 .create())

@@ -17,13 +17,16 @@ public class PrivateStateTest extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
-            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState").contains(counterfactual))
+            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
                 throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
             testStateMigration();
             result.putString("result", "private state checks passed");
             new PairingTest(counterfactual, result).run();
             if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
+            new ApprovalTest(this, counterfactual).run();
+            result.putString("approval", "approval link checks passed");
+            if (counterfactual != null && counterfactual.startsWith("approval")) fail("Counterfactual did not fire: " + counterfactual);
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 new ReplyKeyboardTest(this, counterfactual, result).run();
                 result.putString("reply", "reply keyboard checks passed");

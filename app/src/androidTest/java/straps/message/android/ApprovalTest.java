@@ -1,0 +1,140 @@
+package straps.message.android;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.TextView;
+import java.io.File;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.function.Supplier;
+import org.json.JSONObject;
+import straps.message.EndpointClient;
+import straps.message.EndpointStore;
+import static junit.framework.Assert.*;
+
+final class ApprovalTest {
+    private final Instrumentation runner;
+    private final String invert;
+    private volatile Intent opened;
+
+    ApprovalTest(Instrumentation runner, String invert) {
+        this.runner = runner;
+        this.invert = invert;
+    }
+
+    void run() throws Exception {
+        JSONObject expected;
+        try (InputStream input = ApprovalTest.class.getResourceAsStream("/pairing-known-answer.json")) {
+            expected = new JSONObject(new String(PairingTest.readAll(input), StandardCharsets.UTF_8)).getJSONObject("expected");
+        }
+        JSONObject app = new JSONObject(expected.getString("bundle")).getJSONObject("app");
+        String routes = expected.getString("routes_json"), check = expected.getString("check");
+        File target = new File(runner.getTargetContext().getNoBackupFilesDir(), "endpoint.bin");
+        assertFalse("Run only on a fresh disposable emulator", target.exists());
+        Instrumentation.ActivityMonitor browser = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+                opened = intent;
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        Activity activity = null;
+        runner.addMonitor(browser);
+        try {
+            WrappedState storage = new WrappedState(runner.getTargetContext());
+            EndpointClient seed = new EndpointClient(new EndpointStore() {
+                @Override public byte[] load() { return null; }
+                @Override public void save(byte[] state) { storage.save(state); }
+            });
+            seed.addPair("Work Laptop", app.toString().getBytes(StandardCharsets.UTF_8), routes, true);
+            seed.close();
+            ClipboardManager clipboard = ui(() -> runner.getTargetContext().getSystemService(ClipboardManager.class));
+            runner.runOnMainSync(() -> clipboard.setPrimaryClip(ClipData.newPlainText("before", "before")));
+            activity = runner.startActivitySync(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            Activity shown = activity;
+            View root = ui(() -> shown.getWindow().getDecorView());
+            await(root, "seeded pair", () -> find(root, Button.class, "Approve on relay") != null && root.hasWindowFocus());
+            TextView header = ui(() -> header(root, "Check value: " + check));
+            check("approvalSelectable", header != null && ui(header::isTextSelectable));
+            Button approve = ui(() -> find(root, Button.class, "Approve on relay"));
+            runner.runOnMainSync(approve::performClick);
+            await(root, "approval link", () -> opened != null);
+            String link = app.getString("origin") + "/admin/#routes=" + Base64.getUrlEncoder().withoutPadding().encodeToString(routes.getBytes(StandardCharsets.UTF_8));
+            check("approvalLink", link.equals(opened.getDataString()));
+            check("approvalClipboard", check.equals(ui(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString())));
+            check("approvalStatus", ui(() -> find(root, TextView.class, "Check value copied. Paste it on the relay approval page.") != null));
+        } finally {
+            runner.removeMonitor(browser);
+            if (activity != null) {
+                Activity finished = activity;
+                runner.runOnMainSync(finished::finish);
+                long deadline = SystemClock.uptimeMillis() + 10000;
+                while (!ui(finished::isDestroyed) && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50);
+                assertTrue("Activity destroyed before state cleanup", ui(finished::isDestroyed));
+            }
+            Field client = MainActivity.class.getDeclaredField("client");
+            client.setAccessible(true);
+            EndpointClient loaded = (EndpointClient) client.get(null);
+            if (loaded != null) loaded.close();
+            client.set(null, null);
+            if (target.exists()) assertTrue("Delete disposable endpoint state", target.delete());
+        }
+    }
+
+    private void check(String name, boolean condition) {
+        if (name.equals(invert)) assertFalse(name, condition);
+        else assertTrue(name, condition);
+    }
+
+    private <T> T ui(Supplier<T> read) {
+        FutureTask<T> task = new FutureTask<>(read::get);
+        runner.runOnMainSync(task);
+        try { return task.get(); }
+        catch (ExecutionException failure) { throw new AssertionError(failure.getCause()); }
+        catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
+    }
+
+    private void await(View root, String description, Supplier<Boolean> ready) {
+        long deadline = SystemClock.uptimeMillis() + 10000;
+        while (!ui(ready)) {
+            if (SystemClock.uptimeMillis() >= deadline) fail("Timed out: " + description + "; screen text: " + ui(() -> texts(root, new StringBuilder()).toString()));
+            SystemClock.sleep(50);
+        }
+    }
+
+    private static TextView header(View view, String line) {
+        if (view instanceof TextView && !(view instanceof Button) && ((TextView) view).getText().toString().endsWith("\n" + line)) return (TextView) view;
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
+            TextView match = header(((ViewGroup) view).getChildAt(i), line);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private static StringBuilder texts(View view, StringBuilder out) {
+        if (view instanceof TextView) out.append('[').append(((TextView) view).getText()).append(']');
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) texts(((ViewGroup) view).getChildAt(i), out);
+        return out;
+    }
+
+    private static <T extends View> T find(View view, Class<T> type, String text) {
+        if (type.isInstance(view) && (text == null || text.contentEquals(((TextView) view).getText()))) return type.cast(view);
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
+            T match = find(((ViewGroup) view).getChildAt(i), type, text);
+            if (match != null) return match;
+        }
+        return null;
+    }
+}
