@@ -169,17 +169,17 @@ final class ReplyKeyboardTest {
             straps.message.ChatEntry first = incoming(EARLIER), next = incoming(LATEST);
             String[] sent = new String[1];
             MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
-                    (target, text) -> {
-                        sent[0] = straps.message.Codec.INSTANCE.encode(key, context, new straps.message.Message(text, target.getMid()));
+                    outgoing -> {
+                        sent[0] = straps.message.Codec.INSTANCE.encode(key, context, new straps.message.Message(outgoing.getText(), outgoing.getReplyTo()));
                         return kotlin.Unit.INSTANCE;
                     }, (pair, mids) -> kotlin.Unit.INSTANCE);
             view.setLocked(false);
-            view.update(java.util.Collections.singletonList(first), true);
+            view.update(java.util.Collections.singletonList(first), java.util.Collections.emptyList(), true);
             View screen = view.getRoot();
             screen.findViewWithTag("thread:" + first.getMid()).performClick();
             EditText input = screen.findViewWithTag("composer");
             input.setText("Draft");
-            view.update(java.util.Arrays.asList(first, next), true);
+            view.update(java.util.Arrays.asList(first, next), java.util.Collections.emptyList(), true);
             screen.findViewWithTag("send").performClick();
             TextView target = screen.findViewWithTag("quote");
             boolean pinned = target.getText().toString().contains(body(EARLIER)) &&

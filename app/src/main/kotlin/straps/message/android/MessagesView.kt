@@ -23,16 +23,19 @@ import android.widget.LinearLayout.LayoutParams
 import android.widget.ScrollView
 import android.widget.TextView
 import straps.message.ChatEntry
+import straps.message.SessionEntry
+
 
 internal class MessagesView(
     private val activity: Activity, dark: Boolean, private val refresh: () -> Unit, private val retry: () -> Unit,
-    private val submit: (ChatEntry, String) -> Unit, private val read: (String, Set<String>) -> Unit
+    private val submit: (Outgoing) -> Unit, private val read: (String, Set<String>) -> Unit
 ) {
-    private data class Key(val pair: String, val id: String)
     private data class Draft(var text: String = "", var mid: String? = null, var explicit: Boolean = false, var scroll: Int? = null)
-    private val drafts = mutableMapOf<Key, Draft>()
-    private var threads = emptyMap<Key, List<ChatEntry>>()
-    private var selected: Key? = null
+    private val drafts = mutableMapOf<ConversationKey, Draft>()
+    private var threads = emptyMap<ConversationKey, Conversation>()
+    private var inbound = emptyMap<Pair<String, String>, ConversationKey>()
+    private var offered: SessionEntry? = null
+    private var selected: ConversationKey? = null
     private var managing = false
     private var paired = false
     private var sheet: Dialog? = null
@@ -87,8 +90,11 @@ internal class MessagesView(
     private val composer = field("Message…").apply {
         tag = "composer"; inputType = inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE; maxLines = 4
     }
-    private val send = action("↑", "send", "Send reply") {
-        target()?.let { submit(it, composer.text.toString()) }
+    private val send = action("↑", "send", "Send message") {
+        val k = selected ?: return@action
+        val outgoing = Conversations.compose(k.pair, offered, target(), composer.text.toString(), System.currentTimeMillis())
+        if (outgoing != null) submit(outgoing)
+        else if (offered != null) status.text = "The session list is more than 2 hours old; refresh before sending"
     }.apply { background = shape(teal, 24); setTextColor(Color.WHITE) }
     private val dock = column()
     var locked = true
@@ -138,14 +144,14 @@ internal class MessagesView(
         status.setOnClickListener { showSheet(label(status.text.toString()).apply { pad(16, 16) }) }
     }
 
-    private fun key(entry: ChatEntry) = Key(entry.pair, entry.message.threadId?.let { "agent:$it" } ?: "message:${entry.mid}")
-    private fun List<ChatEntry>.incoming() = lastOrNull { !it.outgoing }
-    private fun List<ChatEntry>.title() = incoming()?.let { it.message.from ?: "Untitled task" } ?: "Saved reply"
+    private fun live(session: SessionEntry) = Conversations.live(session, System.currentTimeMillis())
+    private fun Conversation.listing(): String? = session?.let { Conversations.listing(it, System.currentTimeMillis()) }
+    private fun Conversation.subtitle() = listOfNotNull(label(), listing()).joinToString(" · ")
     private fun target(): ChatEntry? {
         val k = selected ?: return null
-        val entries = threads[k] ?: return null
-        val pinned = drafts[k]?.mid ?: return entries.incoming()
-        return entries.find { !it.outgoing && it.mid == pinned }
+        val conversation = threads[k] ?: return null
+        val pinned = drafts[k]?.mid ?: return conversation.incoming()
+        return conversation.rows.find { !it.outgoing && it.mid == pinned }
     }
     private fun remember() {
         val k = selected ?: return
@@ -154,21 +160,16 @@ internal class MessagesView(
         if (!draft.explicit) draft.mid = if (draft.text.isEmpty()) null else target()?.mid
         if (!restoreScroll) draft.scroll = scroll.scrollY.takeIf { it + scroll.height < body.height - dp(8) }
     }
-    fun sent(entry: ChatEntry) {
-        val k = key(entry)
+    fun sent(outgoing: Outgoing) {
+        val k = outgoing.threadId?.let { Conversations.sessionKey(outgoing.pair, it) } ?: inbound[outgoing.pair to outgoing.replyTo] ?: return
         drafts.remove(k)
         if (selected == k) { composer.setText(""); scroll.scrollTo(0, body.height) }
     }
-    fun update(history: List<ChatEntry>, confirmed: Boolean) {
+    fun update(history: List<ChatEntry>, sessions: List<SessionEntry>, confirmed: Boolean) {
         remember()
         paired = confirmed
-        val inbound = history.filterNot { it.outgoing }.associate { (it.pair to it.mid) to key(it) }
-        val grouped = linkedMapOf<Key, MutableList<ChatEntry>>()
-        for (entry in history.asReversed()) {
-            val k = if (entry.outgoing) inbound[entry.pair to entry.message.replyTo] ?: Key(entry.pair, "sent:${entry.mid}") else key(entry)
-            grouped.getOrPut(k) { mutableListOf() }.add(entry)
-        }
-        threads = grouped.mapValues { it.value.asReversed() }
+        inbound = Conversations.inbound(history)
+        threads = Conversations.group(history, sessions, inbound)
         drafts.keys.retainAll(threads.keys)
         if (selected !in threads) selected = null
         render()
@@ -183,24 +184,25 @@ internal class MessagesView(
         if (!locked) open(null)
         return true
     }
-    private fun open(k: Key?, machines: Boolean = false) {
+    private fun open(k: ConversationKey?, machines: Boolean = false) {
         remember(); sheet?.dismiss()
         activity.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(root.windowToken, 0)
         root.requestFocus(); selected = k; managing = machines; render()
     }
     private fun render() {
         unreadBubbles.clear()
+        offered = null
         restoreScroll = selected != null
         (composer.parent as? LinearLayout)?.removeAllViews()
         header.removeAllViews(); body.removeAllViews(); dock.removeAllViews(); scroll.scrollTo(0, 0)
         val k = selected
-        val entries = threads[k]
+        val conversation = threads[k]
         scroll.tag = if (k == null) "list" else "timeline"
         search.visibility = if (k == null && !managing) View.VISIBLE else View.GONE
         if (k != null || managing) header.addView(action("←", "back", "Back to messages") { back() })
-        if (entries != null) {
+        if (conversation != null) {
             val title = column().apply {
-                addView(label(entries.title() + "  ▾", 18, ink, true).clip()); addView(label(entries.last().label, 13, muted).clip())
+                addView(label(conversation.title() + "  ▾", 18, ink, true).clip()); addView(label(conversation.subtitle(), 13, muted).clip())
                 minimumHeight = dp(56); gravity = Gravity.CENTER_VERTICAL; tag = "switch"
                 setOnClickListener { if (!locked) switcher() }
             }
@@ -210,19 +212,20 @@ internal class MessagesView(
             if (paired) header.addView(action("↻", "refresh", "Refresh inbox", refresh))
             if (k == null) header.addView(action("⋮", "machines", "Manage machines") { open(null, true) })
         }
-        if (threads.values.any { rows -> rows.any { it.pending } }) dock.addView(action("Retry saved submission", "retry", click = retry))
+        if (threads.values.any { c -> c.rows.any { it.pending } }) dock.addView(action("Retry saved submission", "retry", click = retry))
         when {
             managing -> body.addView(settings)
-            k != null && entries != null -> timeline(k, entries)
+            k != null && conversation != null -> timeline(k, conversation)
             else -> list()
         }
     }
     private fun list() {
         body.removeAllViews()
         val query = search.text.toString().trim()
-        for ((k, entries) in threads) {
-            if (entries.title().contains(query, true) || entries.last().label.contains(query, true) || entries.any { it.message.text.contains(query, true) })
-                body.addView(summary(k, entries))
+        for ((k, conversation) in threads) {
+            if (conversation.title().contains(query, true) || conversation.label().contains(query, true) ||
+                conversation.rows.any { it.message.text.contains(query, true) })
+                body.addView(summary(k, conversation))
         }
         if (body.childCount == 0) {
             val prompt = when {
@@ -234,25 +237,26 @@ internal class MessagesView(
             if (!paired) body.addView(action("Manage machines", "setup") { open(null, true) })
         }
     }
-    private fun summary(k: Key, entries: List<ChatEntry>) = row().apply {
-        val latest = entries.last(); val draft = drafts[k]?.text.orEmpty()
+    private fun summary(k: ConversationKey, conversation: Conversation) = row().apply {
+        val latest = conversation.rows.lastOrNull(); val draft = drafts[k]?.text.orEmpty()
         val preview = when {
             draft.isNotEmpty() -> "Draft: $draft"
+            latest == null -> conversation.listing().orEmpty()
             latest.pending -> "Pending: ${latest.message.text}"
             latest.outgoing -> "You: ${latest.message.text}"
             else -> latest.message.text
         }
-        tag = "thread:${entries.incoming()?.mid ?: latest.mid}"; pad(4, 14)
-        val name = entries.title()
+        tag = "thread:${conversation.incoming()?.mid ?: latest?.mid ?: k.id}"; pad(4, 14)
+        val name = conversation.title()
         val initial = name.substring(0, name.offsetByCodePoints(0, 1)).uppercase()
         addView(label(initial, 18, Color.WHITE, true).apply {
             gravity = Gravity.CENTER; background = shape(colors[Math.floorMod(k.hashCode(), colors.size)], 24)
         }, dp(46), dp(46))
         addView(column().apply {
-            pad(12, 0); addView(label(name, 17, ink, true).clip()); addView(label(latest.label, 13, accent).clip())
+            pad(12, 0); addView(label(name, 17, ink, true).clip()); addView(label(conversation.subtitle(), 13, accent).clip())
             addView(label(preview.replace('\n', ' '), 15, muted).clip())
         }, weight())
-        val unread = entries.count { it.unread }
+        val unread = conversation.rows.count { it.unread }
         if (unread > 0) addView(label(unread.toString(), 13, Color.WHITE, true).apply { background = shape(teal); pad(9, 4) })
         setOnClickListener { if (!locked) open(k) }
     }
@@ -268,17 +272,19 @@ internal class MessagesView(
         remember()
         showSheet(column().apply {
             pad(16, 16); addView(label("Conversations", 20, ink, true))
-            for ((k, entries) in threads) addView(summary(k, entries))
+            for ((k, conversation) in threads) addView(summary(k, conversation))
         })
     }
-    private fun markVisible(k: Key) {
+    private fun markVisible(k: ConversationKey) {
         val visible = unreadBubbles.filterValues { it.getGlobalVisibleRect(android.graphics.Rect()) }.keys
         if (visible.isEmpty()) return
         unreadBubbles.keys.removeAll(visible)
-        threads = threads + (k to threads.getValue(k).map { if (it.unread && it.mid in visible) it.copy(unread = false) else it })
+        val conversation = threads.getValue(k)
+        threads = threads + (k to conversation.copy(rows = conversation.rows.map { if (it.unread && it.mid in visible) it.copy(unread = false) else it }))
         read(k.pair, visible)
     }
-    private fun timeline(k: Key, entries: List<ChatEntry>) {
+    private fun timeline(k: ConversationKey, conversation: Conversation) {
+        val entries = conversation.rows
         val originals = entries.filterNot { it.outgoing }.associateBy { it.mid }
         for (entry in entries) {
             val out = entry.outgoing
@@ -306,16 +312,18 @@ internal class MessagesView(
             body.addView(line)
         }
         val draft = drafts.getOrPut(k) { Draft() }
-        if (entries.incoming() != null) {
+        offered = conversation.session?.takeIf(::live)
+        if (conversation.incoming() != null || offered != null) {
             composer.setText(draft.text); composer.setSelection(draft.text.length); showQuote()
             dock.addView(quote)
             dock.addView(row().apply {
                 addView(composer, weight().apply { marginEnd = dp(8) }); addView(send, dp(48), dp(48))
             })
-            send.isEnabled = threads.none { (id, rows) -> id.pair == k.pair && rows.any { it.pending } }
+            send.isEnabled = threads.none { (id, c) -> id.pair == k.pair && c.rows.any { it.pending } }
         }
     }
     private fun showQuote() {
+        quote.visibility = if (target() == null) View.GONE else View.VISIBLE
         quote.text = "↪ ${target()?.message?.text.orEmpty()}"
         quote.setOnClickListener {
             drafts[selected]?.apply { mid = null; explicit = false }

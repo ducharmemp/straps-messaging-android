@@ -57,6 +57,7 @@ interface EndpointStore {
 data class InboxEntry(val mid: String, val message: Message, val pair: String = "", val label: String = "")
 data class ChatEntry(val pair: String, val label: String, val mid: String, val message: Message, val outgoing: Boolean, val pending: Boolean, val unread: Boolean)
 data class PairEntry(val label: String, val confirmed: Boolean, val pairing: Pairing, val routes: String?)
+data class SessionEntry(val pair: String, val label: String, val threadId: String, val title: String, val listedAt: Long)
 data class ReceiveResult(val pair: String, val label: String, val entry: InboxEntry?, val error: Exception?)
 class InvalidHeadException(cause: Exception) : Exception("invalid queue head; left queued for manual action", cause)
 class RelayException(val status: Int) : Exception("relay HTTP status $status")
@@ -84,10 +85,14 @@ object Labels {
     fun normalized(label: String): String = java.text.Normalizer.normalize(label, java.text.Normalizer.Form.NFKC).lowercase(java.util.Locale.ROOT)
 }
 
-class EndpointClient private constructor(private val store: EndpointStore, private val connect: (URL) -> HttpsURLConnection, marker: Boolean) : AutoCloseable {
-    constructor(store: EndpointStore) : this(store, { it.openConnection() as HttpsURLConnection }, true)
-    internal constructor(store: EndpointStore, connect: (URL) -> HttpsURLConnection) : this(store, connect, true)
+class EndpointClient private constructor(
+    private val store: EndpointStore, private val connect: (URL) -> HttpsURLConnection, private val now: () -> Long, marker: Boolean
+) : AutoCloseable {
+    constructor(store: EndpointStore) : this(store, { it.openConnection() as HttpsURLConnection }, System::currentTimeMillis, true)
+    internal constructor(store: EndpointStore, connect: (URL) -> HttpsURLConnection) : this(store, connect, System::currentTimeMillis, true)
+    internal constructor(store: EndpointStore, connect: (URL) -> HttpsURLConnection, now: () -> Long) : this(store, connect, now, true)
     private var state: ObjectNode? = null
+    private val rosterFailures = mutableMapOf<String, Exception>()
     private var closed = false
     private var released = false
     init {
@@ -161,6 +166,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val history = historyOf(next)
         for (i in history.size() - 1 downTo 0) if (history[i]["pair"].textValue() == pair) history.remove(i)
         persist(next)
+        rosterFailures.remove(pair)
     }
 
     private fun persist(next: ObjectNode) {
@@ -170,16 +176,18 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
     private fun confirmedEntry(node: ObjectNode, pair: String): ObjectNode = entryFor(node, pair).also { require(it.get("confirmed").booleanValue()) { "pair not confirmed" } }
 
     @Synchronized fun send(pair: String, message: Message): String {
+        require(message.seq == null) { "the client assigns seq and sent_at" }
         val old = current(); val entry = confirmedEntry(old, pair); require(!entry.has("pending")) { "retry pending send first" }
         val pairing = pairingOf(entry)
-        val count = entry.get("reserved").longValue(); require(count < 1048576) { "direction key reservation limit reached" }
+        val count = entry.get("reserved").longValue(); require(count < Message.MAX_SEQ) { "direction key reservation limit reached" }
         val reserved = old.deepCopy(); entryFor(reserved, pair).put("reserved", count + 1)
         persist(reserved)
+        val outgoing = if (message.version == 4) Message(message.text, message.replyTo, threadId = message.threadId, seq = count + 1, sentAt = now()) else message
         val mid = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
-        val envelope = Codec.encode(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, direction(pairing, true)), message)
+        val envelope = Codec.encode(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, direction(pairing, true)), outgoing)
         val pending = reserved.deepCopy()
         entryFor(pending, pair).set<ObjectNode>("pending", StrictJson.objectNode().put("mid", mid).put("envelope", envelope))
-        appendOutgoing(pending, pair, mid, message)
+        appendOutgoing(pending, pair, mid, outgoing)
         persist(pending)
         return retryPair(pair)!!
     }
@@ -197,7 +205,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         return mid
     }
 
-    private fun savedMessage(item: ObjectNode): Message = objectField(item, "message").let { Message.parse(it, it.has("from"), it.has("thread_id")) }
+    private fun savedMessage(item: ObjectNode): Message = Message.saved(objectField(item, "message"))
     private fun appendOutgoing(node: ObjectNode, pair: String, mid: String, message: Message) {
         historyOf(node).addObject().put("pair", pair).put("mid", mid).set<ObjectNode>("message", message.json())
     }
@@ -206,6 +214,15 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         return entry.get("inbox").map { InboxEntry(StrictJson.string(it as ObjectNode, "mid"), savedMessage(it), pair, label) }
     }
     @Synchronized fun inbox(): List<InboxEntry> = entries().flatMap(::inboxOf)
+    private fun rosterOf(entry: ObjectNode): Roster? = entry.get("roster")?.let { require(it is ObjectNode); Roster.parse(it) }
+
+    @Synchronized fun sessions(): List<SessionEntry> = entries().flatMap { entry ->
+        val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
+        val roster = rosterOf(entry) ?: return@flatMap emptyList()
+        roster.sessions.map { SessionEntry(pair, label, it.threadId, it.from, roster.sentAt) }
+    }
+
+    @Synchronized fun rosterErrors(): Map<String, Exception> = rosterFailures.toMap()
 
     @Synchronized fun history(): List<ChatEntry> {
         val node = current()
@@ -236,6 +253,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
 
     @Synchronized fun drain(limit: Int, active: () -> Boolean): List<ReceiveResult> {
         require(limit > 0)
+        rosterFailures.clear()
         val results = mutableListOf<ReceiveResult>()
         for (entry in entries()) {
             if (!entry.get("confirmed").booleanValue()) continue
@@ -247,13 +265,31 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
                 results.add(result)
                 if (result.entry == null) break
             }
+            if (!active() || closed) return results
+            try { latestPair(pair) } catch (error: Exception) { rosterFailures[pair] = error }
         }
         return results
     }
 
+    private fun latestPair(pair: String) {
+        val old = current(); val oldEntry = entryFor(old, pair); val pairing = pairingOf(oldEntry)
+        val response = request(pairing, pairing.receive, "GET", "/latest", accepted = setOf(200, 204, 404, 405))
+        if (response.status != 200) return
+        val mid = hex(response.header("message-id"), 32)
+        require(response.header("content-type") == "application/octet-stream")
+        require(response.body.all { it.toInt() in 0..127 })
+        val roster = Codec.decodeRoster(Codec.key(pairing.receive.key), Context(pairing.pair, pairing.receive.route, mid, direction(pairing, false)),
+            response.body.toString(Charsets.US_ASCII))
+        val stored = rosterOf(oldEntry)
+        if (stored != null && roster.sentAt <= stored.sentAt && stored.sentAt - now() <= ROSTER_AHEAD_MS) return
+        val next = old.deepCopy()
+        entryFor(next, pair).set<ObjectNode>("roster", roster.json())
+        persist(next)
+    }
+
     private fun receivePair(pair: String): InboxEntry? {
         val old = current(); val oldEntry = entryFor(old, pair); val pairing = pairingOf(oldEntry); val label = StrictJson.string(oldEntry, "label")
-        val response = request(pairing, pairing.receive, "GET")
+        val response = request(pairing, pairing.receive, "GET", oversize = ::InvalidHeadException)
         if (response.status == 204) return null
         val entry: InboxEntry
         val token: String
@@ -281,7 +317,11 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
             require(values.size == 1); return values.single()
         }
     }
-    private fun request(pair: Pairing, credentials: Credentials, method: String, suffix: String = "", body: ByteArray? = null, ack: String? = null): Response {
+    private fun request(
+        pair: Pairing, credentials: Credentials, method: String, suffix: String = "", body: ByteArray? = null, ack: String? = null,
+        accepted: Set<Int> = when (method) { "POST" -> setOf(201, 204); "GET" -> setOf(200, 204); else -> setOf(204) },
+        oversize: (Exception) -> Exception = { it }
+    ): Response {
         val connection = connect(URL("${pair.origin}/v1/mailboxes/${credentials.route}$suffix"))
         try {
             connection.instanceFollowRedirects = false
@@ -295,8 +335,8 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
                 connection.outputStream.use { it.write(body) }
             }
             val status = connection.responseCode
-            val accepted = when (method) { "POST" -> status == 201 || status == 204; "GET" -> status == 200 || status == 204; else -> status == 204 }
-            if (!accepted) throw RelayException(status)
+            if (status !in accepted) throw RelayException(status)
+            if (status != 200 && status != 201) return Response(status, ByteArray(0), connection.headerFields)
             val output = ByteArrayOutputStream()
             connection.inputStream.use { input ->
                 val buffer = ByteArray(4096)
@@ -304,8 +344,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
                     val count = input.read(buffer); if (count == -1) break
                     if (output.size() + count > 65536) {
                         val error = IllegalArgumentException("relay response exceeds 65536 bytes")
-                        if (method == "GET" && status == 200) throw InvalidHeadException(error)
-                        throw error
+                        throw if (status == 200) oversize(error) else error
                     }
                     output.write(buffer, 0, count)
                 }
@@ -319,8 +358,10 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val seen = mutableSetOf<String>()
         inbox.forEach { message ->
             require(message is ObjectNode); StrictJson.fields(message, setOf("mid", "message"))
-            require(seen.add(hex(StrictJson.string(message, "mid"), 32))); require(savedMessage(message).from == null || pair.role == "app")
+            require(seen.add(hex(StrictJson.string(message, "mid"), 32)))
+            require(savedMessage(message).let { (it.from == null || pair.role == "app") && it.version != 4 })
         }
+        rosterOf(item)
         if (item.has("pending")) {
             require(count.longValue() > 0)
             val pending = objectField(item, "pending"); StrictJson.fields(pending, setOf("mid", "envelope"))
@@ -379,7 +420,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val pending = mutableMapOf<String, Message>()
         val confirmed = mutableSetOf<String>()
         list.forEach { item ->
-            require(item is ObjectNode); StrictJson.fields(item, setOf("label", "confirmed", "pairing", "routes", "reserved", "inbox"), setOf("pending"))
+            require(item is ObjectNode); StrictJson.fields(item, setOf("label", "confirmed", "pairing", "routes", "reserved", "inbox"), setOf("pending", "roster"))
             val label = StrictJson.string(item, "label"); require(Labels.storable(label) && labels.add(label))
             require(item.get("confirmed").isBoolean)
             val pair = Pairing.parse(StrictJson.bytes(objectField(item, "pairing"))); require(pair.role == "app")
@@ -404,6 +445,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         return kept
     }
     companion object {
+        const val ROSTER_AHEAD_MS = 2 * 60 * 60 * 1000L
         private val random = SecureRandom()
         private val active = Collections.newSetFromMap(IdentityHashMap<EndpointStore, Boolean>())
     }

@@ -26,6 +26,7 @@ import straps.message.PairEntry
 import straps.message.PairingProtocol
 import straps.message.PairingSession
 import straps.message.RelayException
+import straps.message.SessionEntry
 import straps.message.SessionState
 import java.security.SecureRandom
 import java.util.concurrent.Executors
@@ -130,20 +131,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun submit(target: ChatEntry, text: String) {
+    private fun submit(outgoing: Outgoing) {
+        val text = outgoing.text
         if (text.isBlank() || text.toByteArray().size > 8192 || '\u0000' in text) {
-            status.text = "Enter a reply of 1–8192 bytes without NUL"
+            status.text = "Enter a message of 1–8192 bytes without NUL"
             return
         }
         perform {
             val endpoint = client!!
             val before = endpoint.history().size
             try {
-                endpoint.send(target.pair, Message(text, target.mid))
-                "Reply submitted"
+                endpoint.send(outgoing.pair, Message(text, outgoing.replyTo, threadId = outgoing.threadId))
+                if (outgoing.threadId == null) "Reply submitted" else "Message submitted"
             } finally {
-                if (endpoint.history().drop(before).any { it.outgoing && it.pair == target.pair && it.message.replyTo == target.mid }) {
-                    runOnUiThread { messages.sent(target) }
+                if (endpoint.history().drop(before).any {
+                        it.outgoing && it.pair == outgoing.pair && it.message.replyTo == outgoing.replyTo && it.message.threadId == outgoing.threadId
+                    }) {
+                    runOnUiThread { messages.sent(outgoing) }
                 }
             }
         }
@@ -151,12 +155,11 @@ class MainActivity : Activity() {
 
     private fun receiveAll(): String {
         val results = client!!.drain(20) { foreground && !restartRequired && !isDestroyed }
-        val failures = results.filter { it.error != null }.map { result ->
-            val reason = (result.error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" }
-                ?: result.error!!.javaClass.simpleName
-            "${result.label}: $reason"
-        }
-        if (failures.isNotEmpty()) return failures.joinToString("\n")
+        fun reason(error: Exception) = (error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" } ?: error.javaClass.simpleName
+        val failures = results.filter { it.error != null }.map { "${it.label}: ${reason(it.error!!)}" }
+        val labels = client!!.pairs().associate { it.pairing.pair to it.label }
+        val slots = client!!.rosterErrors().map { (pair, error) -> "${labels[pair] ?: pair} session list: ${reason(error)}" }
+        if (failures.isNotEmpty() || slots.isNotEmpty()) return (failures + slots).joinToString("\n")
         return if (results.filter { it.entry != null }.groupingBy { it.pair }.eachCount().values.any { it >= 20 })
             "Refresh again to check for more messages" else "Refresh finished"
     }
@@ -195,10 +198,10 @@ class MainActivity : Activity() {
 
     private fun update(message: String) {
         val endpoint = client
-        val snapshot: Pair<List<PairEntry>, List<ChatEntry>>? = if (restartRequired || endpoint == null) null else try {
+        val snapshot: Triple<List<PairEntry>, List<ChatEntry>, List<SessionEntry>>? = if (restartRequired || endpoint == null) null else try {
             val pairs = endpoint.pairs()
             require(pairs.all { it.pairing.role == "app" })
-            pairs to endpoint.history()
+            Triple(pairs, endpoint.history(), endpoint.sessions())
         } catch (_: Exception) {
             restartRequired = true
             null
@@ -222,7 +225,7 @@ class MainActivity : Activity() {
             inbox.removeAllViews()
             pairs.filter { it.confirmed }.forEach { pair -> pairHeader(pair) }
             messages.locked = !ready
-            messages.update(snapshot?.second.orEmpty(), confirmed)
+            messages.update(snapshot?.second.orEmpty(), snapshot?.third.orEmpty(), confirmed)
         }
     }
 

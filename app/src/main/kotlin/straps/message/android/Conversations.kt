@@ -1,0 +1,58 @@
+package straps.message.android
+
+import straps.message.ChatEntry
+import straps.message.SessionEntry
+
+internal data class Outgoing(val pair: String, val replyTo: String?, val threadId: String?, val text: String)
+
+internal data class ConversationKey(val pair: String, val id: String)
+
+internal data class Conversation(val rows: List<ChatEntry>, val session: SessionEntry?) {
+    fun incoming() = rows.lastOrNull { !it.outgoing }
+    fun title() = session?.title ?: incoming()?.let { it.message.from ?: "Untitled task" }
+        ?: if (rows.any { it.message.threadId != null }) "Unlisted session" else "Saved reply"
+    fun label() = rows.lastOrNull()?.label ?: session?.label.orEmpty()
+}
+
+internal object Conversations {
+    const val HOUR_MS = 60 * 60 * 1000L
+    const val DAY_MS = 24 * HOUR_MS
+    const val LIVE_MS = 2 * HOUR_MS
+
+    fun key(entry: ChatEntry) = entry.message.threadId?.let { sessionKey(entry.pair, it) } ?: ConversationKey(entry.pair, "message:${entry.mid}")
+    fun sessionKey(pair: String, threadId: String) = ConversationKey(pair, "agent:$threadId")
+    fun inbound(history: List<ChatEntry>) = history.filterNot { it.outgoing }.associate { (it.pair to it.mid) to key(it) }
+
+    fun group(
+        history: List<ChatEntry>, sessions: List<SessionEntry>, inbound: Map<Pair<String, String>, ConversationKey> = inbound(history)
+    ): Map<ConversationKey, Conversation> {
+        val grouped = linkedMapOf<ConversationKey, MutableList<ChatEntry>>()
+        for (entry in history.asReversed()) {
+            val k = if (entry.outgoing && entry.message.threadId == null) {
+                inbound[entry.pair to entry.message.replyTo] ?: ConversationKey(entry.pair, "sent:${entry.mid}")
+            } else key(entry)
+            grouped.getOrPut(k) { mutableListOf() }.add(entry)
+        }
+        val listed = sessions.associateBy { sessionKey(it.pair, it.threadId) }
+        return grouped.mapValues { Conversation(it.value.asReversed(), listed[it.key]) } +
+            listed.filterKeys { it !in grouped }.mapValues { Conversation(emptyList(), it.value) }
+    }
+
+    fun live(session: SessionEntry, now: Long) = now - session.listedAt in -DAY_MS until LIVE_MS
+
+    fun compose(pair: String, offered: SessionEntry?, target: ChatEntry?, text: String, now: Long): Outgoing? = when {
+        offered != null -> if (live(offered, now)) Outgoing(pair, target?.mid, offered.threadId, text) else null
+        target != null -> Outgoing(target.pair, target.mid, null, text)
+        else -> null
+    }
+
+    fun listing(session: SessionEntry, now: Long): String {
+        val age = now - session.listedAt
+        return when {
+            live(session, now) -> "Live"
+            age < 0 -> "Listed with a clock ahead of this phone"
+            age < DAY_MS -> "Listed ${age / HOUR_MS} h ago"
+            else -> "Listed ${age / DAY_MS} d ago"
+        }
+    }
+}
