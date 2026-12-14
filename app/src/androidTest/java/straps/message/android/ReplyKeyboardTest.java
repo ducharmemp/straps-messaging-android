@@ -12,6 +12,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ScrollView;
@@ -28,7 +29,7 @@ import static junit.framework.Assert.*;
 
 final class ReplyKeyboardTest {
     private static final String FIRST_MID = "00000000000000000000000000000000";
-    private static final String SECOND_MID = "00000000000000000000000000000001";
+    private static final int OTHER = 4, EARLIER = 24, LATEST = 25;
     private static final String TITLE = "Shared task";
     private final Instrumentation runner;
     private final String invert;
@@ -53,13 +54,17 @@ final class ReplyKeyboardTest {
     private static byte[] state() throws Exception {
         JSONObject pairing = new JSONObject().put("v", 1).put("role", "app").put("origin", "https://127.0.0.1:1")
                 .put("pair", FIRST_MID).put("send", credentials("1", "3")).put("receive", credentials("2", "4"));
-        JSONArray entries = new JSONArray();
-        for (int i = 0; i < 20; i++) {
-            JSONObject message = new JSONObject().put("text", "Disposable message " + i);
-            if (i < 2) message.put("from", TITLE);
-            entries.put(new JSONObject().put("mid", String.format(Locale.ROOT, "%032x", i)).put("message", message));
+        JSONArray entries = new JSONArray(), history = new JSONArray();
+        for (int i = 0; i <= LATEST; i++) {
+            JSONObject message = new JSONObject().put("text", body(i));
+            if (i != 2) message.put("from", TITLE);
+            if (i >= 3) message.put("thread_id", mid(i == OTHER ? 101 : 100));
+            history.put(new JSONObject().put("pair", FIRST_MID).put("mid", mid(i)).put("unread", i == 3 || i == LATEST));
+            entries.put(new JSONObject().put("mid", mid(i)).put("message", message));
         }
-        return new JSONObject().put("v", 1).put("reserved", 0).put("pairing", pairing).put("inbox", entries)
+        JSONObject pair = new JSONObject().put("label", "Editor").put("confirmed", true).put("routes", JSONObject.NULL)
+                .put("reserved", 0).put("pairing", pairing).put("inbox", entries);
+        return new JSONObject().put("v", 2).put("pairs", new JSONArray().put(pair)).put("history", history)
                 .toString().getBytes(StandardCharsets.UTF_8);
     }
 
@@ -70,25 +75,29 @@ final class ReplyKeyboardTest {
             new WrappedState(runner.getTargetContext()).save(state());
             activity = runner.startActivitySync(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             root = ui(() -> activity.getWindow().getDecorView());
-            await("seeded inbox", () -> find(root, Button.class, "Reply") != null && root.hasWindowFocus());
-            composer = ui(() -> find(root, EditText.class, null));
-            send = ui(() -> find(root, Button.class, "Send reply"));
-            inbox = ui(() -> find(root, ScrollView.class, null));
+            await("seeded inbox", () -> thread(2) != null && root.hasWindowFocus());
+            check("legacy", ui(() -> row("Untitled task", 2)));
+            check("titles", ui(() -> row(TITLE, 0) && row(TITLE, 1)));
+            check("threadRows", ui(() -> row(TITLE, LATEST) && row(TITLE, OTHER) && thread(EARLIER) == null));
+            open(LATEST);
+            check("timeline", ui(() -> shows(EARLIER) && shows(LATEST) && !shows(OTHER)));
+            TextView earlier = ui(() -> root.findViewWithTag("reply:" + mid(EARLIER)));
+            check("button", ui(() -> "Reply".contentEquals(earlier.getText()) && earlier.isClickable()));
+            await("earlier reply visible", () -> clear(earlier, window().bottom));
+            tap(ui(() -> bounds(earlier)));
+            check("selection", ui(() -> quoted(EARLIER)));
+            await("keyboard after Reply", this::imeVisible);
+            runner.getUiAutomation().waitForIdle(500, 10000);
+            check("replyIme", ui(this::imeVisible));
+            runner.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            await("keyboard hidden after reply selection", () -> !imeVisible());
+            runner.getUiAutomation().waitForIdle(500, 10000);
             int before = ui(() -> inbox.getHeight());
-            check("legacy", ui(() -> row("Untitled task", 2) != null));
-            check("titles", ui(() -> row(TITLE, 0) != null && row(TITLE, 1) != null));
-            Button second = ui(() -> {
-                TextView row = row(TITLE, 1);
-                ViewGroup group = (ViewGroup) row.getParent();
-                return (Button) group.getChildAt(group.indexOfChild(row) + 1);
-            });
-            check("button", ui(() -> "Reply".contentEquals(second.getText())));
-            tap(ui(() -> bounds(second)));
-            check("selection", ui(() -> ("Reply to " + TITLE).contentEquals(composer.getHint())));
             tap(ui(() -> bounds(composer)));
             await("visible software keyboard", this::imeVisible);
             runner.getUiAutomation().waitForIdle(500, 10000);
             check("ime", ui(() -> imeVisible() && imeTop() < window().bottom));
+            check("anchored", ui(() -> inbox.getScrollY() > 0 && inbox.getScrollY() + inbox.getHeight() == inbox.getChildAt(0).getHeight()));
             Rect keyboard = ui(() -> new Rect(window().left, imeTop(), window().right, window().bottom));
             for (int attempt = 0; attempt < 5 && ui(() -> composer.length() == 0); attempt++) {
                 tap(keyboard);
@@ -104,28 +113,50 @@ final class ReplyKeyboardTest {
             check("send", ui(() -> imeVisible() && send.isEnabled() && clear(send, top)));
             runner.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             await("hidden keyboard and restored inbox", () -> !imeVisible() && inbox.getHeight() == before);
-            check("restored", ui(() -> during > 0 && during < before && inbox.getHeight() == before && clear(second, window().bottom)));
+            check("restored", ui(() -> during > 0 && during < before && clear(root.findViewWithTag("reply:" + mid(EARLIER)), window().bottom)));
             result.putInt("restoredInboxHeight", ui(() -> inbox.getHeight()));
             result.putString("restoredGeometry", ui(() -> "send=" + bounds(send) + " enabled=" + send.isEnabled() + " window=" + window()
                     + " systemBars=" + root.getRootWindowInsets().getInsets(WindowInsets.Type.systemBars()) + " decor=" + bounds(root)));
-            TextView status = ui(() -> (TextView) ((ViewGroup) composer.getParent()).getChildAt(0));
-            String idle = ui(() -> status.getText().toString());
+            String draft = ui(() -> composer.getText().toString());
+            runner.runOnMainSync(() -> inbox.scrollTo(0, inbox.getChildAt(0).getHeight() / 2));
+            int position = ui(() -> inbox.getScrollY());
+            back();
+            check("unseen", ui(() -> find(thread(LATEST), TextView.class, "1") != null));
+            open(OTHER);
+            check("draftIsolation", ui(() -> composer.length() == 0 && shows(OTHER) && !shows(EARLIER) && !shows(LATEST) && !quoted(EARLIER)));
+            runner.runOnMainSync(() -> composer.setText("Other draft"));
+            runner.runOnMainSync(() -> root.findViewWithTag("switch").performClick());
+            runner.getUiAutomation().waitForIdle(500, 10000);
+            AccessibilityNodeInfo sheet = runner.getUiAutomation().getRootInActiveWindow();
+            check("switchPreview", sheet != null && !sheet.findAccessibilityNodeInfosByText("Draft: Other draft").isEmpty());
+            Rect destination = new Rect();
+            sheet.findAccessibilityNodeInfosByText("Draft: " + draft).get(0).getBoundsInScreen(destination);
+            tap(destination);
+            await("selected conversation", () -> root.hasWindowFocus() && shows(LATEST));
+            runner.getUiAutomation().waitForIdle(500, 10000);
+            check("scrollRestored", ui(() -> position > 0 && inbox.getScrollY() == position));
+            check("draftRestored", ui(() -> draft.contentEquals(composer.getText()) && quoted(EARLIER)));
+            await("send restored draft", () -> send.isEnabled() && clear(send, window().bottom));
+            String idle = ui(this::status);
             int sendTaps = 0;
-            while (sendTaps < 5 && ui(() -> idle.contentEquals(status.getText()))) {
+            while (sendTaps < 5 && ui(() -> idle.equals(status()))) {
                 tap(ui(() -> bounds(send)));
                 sendTaps++;
                 long until = SystemClock.uptimeMillis() + 2000;
-                while (SystemClock.uptimeMillis() < until && ui(() -> idle.contentEquals(status.getText()))) SystemClock.sleep(50);
+                while (SystemClock.uptimeMillis() < until && ui(() -> idle.equals(status()))) SystemClock.sleep(50);
             }
             result.putInt("sendTaps", sendTaps);
-            await("failed loopback submission", () -> find(root, TextView.class, "Operation failed (ConnectException); retry saved submission if needed") != null);
+            await("failed loopback submission", () -> status().startsWith("Operation failed"));
+            check("sentReset", ui(() -> composer.length() == 0 && quoted(LATEST) && !send.isEnabled() && shows(LATEST)));
             JSONObject saved = new JSONObject(new String(new WrappedState(runner.getTargetContext()).load(), StandardCharsets.UTF_8));
             JSONObject entry = saved.getJSONArray("pairs").getJSONObject(0);
             JSONObject pending = entry.getJSONObject("pending"), pairing = entry.getJSONObject("pairing"), creds = pairing.getJSONObject("send");
             String envelope = pending.getString("envelope");
             straps.message.Context context = new straps.message.Context(pairing.getString("pair"), creds.getString("route"), pending.getString("mid"), "app-to-editor");
             straps.message.Message reply = straps.message.Codec.INSTANCE.decode(straps.message.Codec.INSTANCE.key(creds.getString("key")), context, envelope);
-            check("routing", SECOND_MID.equals(reply.getReplyTo()));
+            check("routing", mid(EARLIER).equals(reply.getReplyTo()));
+            check("replyText", draft.equals(reply.getText()));
+            checkImplicitTarget(context, straps.message.Codec.INSTANCE.key(creds.getString("key")));
             check("replyVersion", new JSONObject(new String(java.util.Base64.getUrlDecoder().decode(envelope.split("\\.")[0]), StandardCharsets.UTF_8)).getInt("v") == 1 && reply.getFrom() == null);
         } finally {
             if (activity != null) runner.runOnMainSync(activity::finish);
@@ -133,8 +164,78 @@ final class ReplyKeyboardTest {
         }
     }
 
-    private TextView row(String title, int index) {
-        return find(root, TextView.class, "From: " + title + "\nDisposable message " + index);
+    private void checkImplicitTarget(straps.message.Context context, byte[] key) {
+        boolean[] targets = ui(() -> {
+            straps.message.ChatEntry first = incoming(EARLIER), next = incoming(LATEST);
+            String[] sent = new String[1];
+            MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
+                    (target, text) -> {
+                        sent[0] = straps.message.Codec.INSTANCE.encode(key, context, new straps.message.Message(text, target.getMid()));
+                        return kotlin.Unit.INSTANCE;
+                    }, (pair, mids) -> kotlin.Unit.INSTANCE);
+            view.setLocked(false);
+            view.update(java.util.Collections.singletonList(first), true);
+            View screen = view.getRoot();
+            screen.findViewWithTag("thread:" + first.getMid()).performClick();
+            EditText input = screen.findViewWithTag("composer");
+            input.setText("Draft");
+            view.update(java.util.Arrays.asList(first, next), true);
+            screen.findViewWithTag("send").performClick();
+            TextView target = screen.findViewWithTag("quote");
+            boolean pinned = target.getText().toString().contains(body(EARLIER)) &&
+                    first.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
+            input.setText("");
+            input.setText("New reply");
+            screen.findViewWithTag("send").performClick();
+            boolean reset = target.getText().toString().contains(body(LATEST)) &&
+                    next.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
+            screen.findViewWithTag("reply:" + first.getMid()).performClick();
+            input.setText("");
+            input.setText("Selected reply");
+            screen.findViewWithTag("send").performClick();
+            boolean selected = target.getText().toString().contains(body(EARLIER)) &&
+                    first.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
+            return new boolean[]{pinned, reset, selected};
+        });
+        check("implicitTarget", targets[0]);
+        check("emptyTarget", targets[1]);
+        check("explicitTarget", targets[2]);
+    }
+
+    private static straps.message.ChatEntry incoming(int index) {
+        straps.message.Message message = new straps.message.Message(body(index), null, TITLE, mid(100));
+        return new straps.message.ChatEntry(FIRST_MID, "Editor", mid(index), message, false, false, false);
+    }
+
+    private static String mid(int index) { return String.format(Locale.ROOT, "%032x", index); }
+    private static String body(int index) { return "Disposable message " + index; }
+    private View thread(int index) { return root.findViewWithTag("thread:" + mid(index)); }
+    private String status() { return root.<TextView>findViewWithTag("status").getText().toString(); }
+    private boolean shows(int index) { return find(inbox, TextView.class, body(index)) != null; }
+
+    private boolean row(String title, int index) {
+        View row = thread(index);
+        if (row == null || !row.isClickable()) return false;
+        String content = texts(row, new StringBuilder()).toString();
+        return content.contains(title) && content.contains(body(index));
+    }
+
+    private boolean quoted(int index) {
+        TextView quote = root.findViewWithTag("quote");
+        return quote != null && quote.isShown() && quote.getText().toString().contains(body(index));
+    }
+
+    private void open(int index) {
+        runner.runOnMainSync(() -> thread(index).performClick());
+        await("thread " + index, () -> root.findViewWithTag("composer") != null && root.findViewWithTag("timeline") != null);
+        composer = ui(() -> root.findViewWithTag("composer"));
+        send = ui(() -> root.findViewWithTag("send"));
+        inbox = ui(() -> root.findViewWithTag("timeline"));
+    }
+
+    private void back() {
+        runner.runOnMainSync(() -> root.findViewWithTag("back").performClick());
+        await("thread list", () -> thread(LATEST) != null && thread(OTHER) != null);
     }
     private Rect window() { return activity.getWindowManager().getCurrentWindowMetrics().getBounds(); }
     private boolean imeVisible() { return root.getRootWindowInsets().isVisible(WindowInsets.Type.ime()); }
@@ -185,7 +286,7 @@ final class ReplyKeyboardTest {
     }
 
     private static StringBuilder texts(View view, StringBuilder out) {
-        if (view instanceof TextView && !(view instanceof Button) && !((TextView) view).getText().toString().startsWith("From: ")) out.append('[').append(((TextView) view).getText()).append(']');
+        if (view instanceof TextView) out.append('[').append(((TextView) view).getText()).append(']');
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) texts(((ViewGroup) view).getChildAt(i), out);
         return out;
     }

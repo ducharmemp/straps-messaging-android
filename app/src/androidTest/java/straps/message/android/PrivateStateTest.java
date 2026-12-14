@@ -17,7 +17,7 @@ public class PrivateStateTest extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
-            if (counterfactual != null && !Arrays.asList("selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
+            if (counterfactual != null && !Arrays.asList("sentReset", "implicitTarget", "emptyTarget", "explicitTarget", "switchPreview", "replyIme", "anchored", "scrollRestored", "unseen", "threadRows", "timeline", "draftIsolation", "draftRestored", "replyText", "selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
                 throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
             testStateMigration();

@@ -65,6 +65,8 @@ final class ApprovalTest {
             activity = runner.startActivitySync(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             Activity shown = activity;
             View root = ui(() -> shown.getWindow().getDecorView());
+            await(root, "machines", () -> root.hasWindowFocus() && root.findViewWithTag("machines") != null && root.findViewWithTag("machines").isEnabled());
+            runner.runOnMainSync(() -> root.findViewWithTag("machines").performClick());
             await(root, "seeded pair", () -> find(root, Button.class, "Approve on relay") != null && root.hasWindowFocus());
             TextView header = ui(() -> header(root, "Check value: " + check));
             check("approvalSelectable", header != null && ui(header::isTextSelectable));
@@ -115,7 +117,10 @@ final class ApprovalTest {
     }
 
     private static TextView header(View view, String line) {
-        if (view instanceof TextView && !(view instanceof Button) && ((TextView) view).getText().toString().endsWith("\n" + line)) return (TextView) view;
+        if (view instanceof TextView && !(view instanceof Button)) {
+            String text = ((TextView) view).getText().toString();
+            if (text.equals(line) || text.endsWith("\n" + line)) return (TextView) view;
+        }
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
             TextView match = header(((ViewGroup) view).getChildAt(i), line);
             if (match != null) return match;

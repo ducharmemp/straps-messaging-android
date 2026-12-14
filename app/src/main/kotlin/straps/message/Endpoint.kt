@@ -55,6 +55,7 @@ interface EndpointStore {
 }
 
 data class InboxEntry(val mid: String, val message: Message, val pair: String = "", val label: String = "")
+data class ChatEntry(val pair: String, val label: String, val mid: String, val message: Message, val outgoing: Boolean, val pending: Boolean, val unread: Boolean)
 data class PairEntry(val label: String, val confirmed: Boolean, val pairing: Pairing, val routes: String?)
 data class ReceiveResult(val pair: String, val label: String, val entry: InboxEntry?, val error: Exception?)
 class InvalidHeadException(cause: Exception) : Exception("invalid queue head; left queued for manual action", cause)
@@ -100,7 +101,8 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
     }
     private fun open() { check(!closed) { "client closed or persistence failed" } }
     private fun current(): ObjectNode { open(); return state ?: emptyState() }
-    private fun emptyState(): ObjectNode = StrictJson.objectNode().put("v", 2).also { it.putArray("pairs") }
+    private fun emptyState(): ObjectNode = StrictJson.objectNode().put("v", 2).also { it.putArray("pairs"); it.putArray("history") }
+    private fun historyOf(node: ObjectNode): ArrayNode = node.get("history") as ArrayNode
     private fun entries(node: ObjectNode = current()): List<ObjectNode> = (node.get("pairs") as ArrayNode).map { it as ObjectNode }
     private fun pairingOf(entry: ObjectNode): Pairing = Pairing.parse(StrictJson.bytes(objectField(entry, "pairing")))
     private fun entryFor(node: ObjectNode, pair: String): ObjectNode =
@@ -156,6 +158,8 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val index = entries(next).indexOfFirst { pairingOf(it).pair == pair }
         require(index >= 0) { "unknown pair" }
         list.remove(index)
+        val history = historyOf(next)
+        for (i in history.size() - 1 downTo 0) if (history[i]["pair"].textValue() == pair) history.remove(i)
         persist(next)
     }
 
@@ -175,6 +179,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val envelope = Codec.encode(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, direction(pairing, true)), message)
         val pending = reserved.deepCopy()
         entryFor(pending, pair).set<ObjectNode>("pending", StrictJson.objectNode().put("mid", mid).put("envelope", envelope))
+        appendOutgoing(pending, pair, mid, message)
         persist(pending)
         return retryPair(pair)!!
     }
@@ -192,16 +197,58 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         return mid
     }
 
-    private fun savedMessage(item: ObjectNode): Message = objectField(item, "message").let { Message.parse(it, it.has("from")) }
+    private fun savedMessage(item: ObjectNode): Message = objectField(item, "message").let { Message.parse(it, it.has("from"), it.has("thread_id")) }
+    private fun appendOutgoing(node: ObjectNode, pair: String, mid: String, message: Message) {
+        historyOf(node).addObject().put("pair", pair).put("mid", mid).set<ObjectNode>("message", message.json())
+    }
     private fun inboxOf(entry: ObjectNode): List<InboxEntry> {
         val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
         return entry.get("inbox").map { InboxEntry(StrictJson.string(it as ObjectNode, "mid"), savedMessage(it), pair, label) }
     }
     @Synchronized fun inbox(): List<InboxEntry> = entries().flatMap(::inboxOf)
 
-    @Synchronized fun receive(): List<ReceiveResult> = entries().filter { it.get("confirmed").booleanValue() }.map { entry ->
-        val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
-        try { ReceiveResult(pair, label, receivePair(pair), null) } catch (error: Exception) { ReceiveResult(pair, label, null, error) }
+    @Synchronized fun history(): List<ChatEntry> {
+        val node = current()
+        val pairs = entries(node).associateBy { pairingOf(it).pair }
+        val received = inbox().associateBy { it.pair to it.mid }
+        return historyOf(node).map { row ->
+            val pair = StrictJson.string(row as ObjectNode, "pair"); val mid = StrictJson.string(row, "mid")
+            val entry = pairs.getValue(pair)
+            val outgoing = row.has("message")
+            val message = if (outgoing) savedMessage(row) else received.getValue(pair to mid).message
+            ChatEntry(pair, StrictJson.string(entry, "label"), mid, message, outgoing,
+                outgoing && entry.path("pending").path("mid").textValue() == mid, row.path("unread").booleanValue())
+        }
+    }
+
+    @Synchronized fun markRead(pair: String, mids: Set<String>) {
+        val old = current()
+        val indices = historyOf(old).withIndex().filter { (_, row) ->
+            row.path("unread").booleanValue() && row["pair"].textValue() == pair && row["mid"].textValue() in mids
+        }
+        if (indices.isEmpty()) return
+        val next = old.deepCopy()
+        indices.forEach { (i, _) -> (historyOf(next)[i] as ObjectNode).put("unread", false) }
+        persist(next)
+    }
+
+    @Synchronized fun receive(): List<ReceiveResult> = drain(1) { true }
+
+    @Synchronized fun drain(limit: Int, active: () -> Boolean): List<ReceiveResult> {
+        require(limit > 0)
+        val results = mutableListOf<ReceiveResult>()
+        for (entry in entries()) {
+            if (!entry.get("confirmed").booleanValue()) continue
+            val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
+            for (attempt in 0 until limit) {
+                if (!active() || closed) return results
+                val result = try { ReceiveResult(pair, label, receivePair(pair), null) }
+                    catch (error: Exception) { ReceiveResult(pair, label, null, error) }
+                results.add(result)
+                if (result.entry == null) break
+            }
+        }
+        return results
     }
 
     private fun receivePair(pair: String): InboxEntry? {
@@ -222,6 +269,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         if (inboxOf(oldEntry).none { it.mid == entry.mid }) {
             val next = old.deepCopy()
             (entryFor(next, pair).get("inbox") as ArrayNode).add(StrictJson.objectNode().put("mid", entry.mid).set<ObjectNode>("message", entry.message.json()))
+            historyOf(next).addObject().put("pair", pair).put("mid", entry.mid).put("unread", true)
             persist(next)
         }
         request(pairing, pairing.receive, "DELETE", ack = token)
@@ -265,7 +313,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
             return Response(status, output.toByteArray(), connection.headerFields)
         } finally { connection.disconnect() }
     }
-    private fun validateEntry(item: ObjectNode, pair: Pairing) {
+    private fun validateEntry(item: ObjectNode, pair: Pairing): Message? {
         val count = item.get("reserved"); require(count.isIntegralNumber && count.bigIntegerValue() >= java.math.BigInteger.ZERO && count.bigIntegerValue() <= java.math.BigInteger.valueOf(1048576))
         val inbox = item.get("inbox"); require(inbox.isArray)
         val seen = mutableSetOf<String>()
@@ -277,8 +325,34 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
             require(count.longValue() > 0)
             val pending = objectField(item, "pending"); StrictJson.fields(pending, setOf("mid", "envelope"))
             val mid = hex(StrictJson.string(pending, "mid"), 32)
-            Codec.decode(Codec.key(pair.send.key), Context(pair.pair, pair.send.route, mid, direction(pair, true)), StrictJson.string(pending, "envelope"))
+            return Codec.decode(Codec.key(pair.send.key), Context(pair.pair, pair.send.route, mid, direction(pair, true)), StrictJson.string(pending, "envelope"))
         }
+        return null
+    }
+
+    private fun validateHistory(node: ObjectNode, pending: Map<String, Message>) {
+        val pairs = entries(node).associateBy { pairingOf(it).pair }
+        val incoming = pairs.mapValues { it.value["inbox"].iterator() }
+        val sent = pairs.mapValues { mutableSetOf<String>() }
+        val history = node.get("history"); require(history is ArrayNode)
+        for (row in history) {
+            require(row is ObjectNode)
+            val pair = StrictJson.string(row, "pair"); val mid = hex(StrictJson.string(row, "mid"), 32)
+            val entry = requireNotNull(pairs[pair])
+            if (row.has("message")) {
+                StrictJson.fields(row, setOf("pair", "mid", "message"))
+                val message = savedMessage(row); require(message.from == null)
+                val mids = sent.getValue(pair)
+                require(mids.add(mid) && mids.size <= entry["reserved"].longValue())
+                if (mid == entry.path("pending").path("mid").textValue()) require(message.json() == pending.getValue(pair).json())
+            } else {
+                StrictJson.fields(row, setOf("pair", "mid", "unread")); require(row["unread"].isBoolean)
+                val inbox = incoming.getValue(pair)
+                require(inbox.hasNext() && inbox.next()["mid"].textValue() == mid)
+            }
+        }
+        require(incoming.values.none { it.hasNext() })
+        for (pair in pending.keys) require(pairs.getValue(pair)["pending"]["mid"].textValue() == sent.getValue(pair).lastOrNull())
     }
 
     private fun migrate(node: ObjectNode): ObjectNode {
@@ -289,6 +363,7 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         entry.putNull("routes")
         entry.set<ObjectNode>("reserved", node.get("reserved")); entry.set<ObjectNode>("inbox", node.get("inbox"))
         if (node.has("pending")) entry.set<ObjectNode>("pending", node.get("pending"))
+        next.remove("history")
         return next
     }
 
@@ -296,11 +371,13 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
         val parsed = StrictJson.parse(bytes)
         val v = parsed.get("v")
         val node = if (v?.isIntegralNumber == true && v.bigIntegerValue() == java.math.BigInteger.ONE) migrate(parsed) else parsed
-        StrictJson.fields(node, setOf("v", "pairs"))
+        StrictJson.fields(node, setOf("v", "pairs"), setOf("history"))
         require(node.get("v").isIntegralNumber && node.get("v").bigIntegerValue() == java.math.BigInteger.valueOf(2))
         val list = node.get("pairs"); require(list is ArrayNode && list.size() <= Labels.MAX_PAIRS)
         val labels = mutableSetOf<String>(); val values = mutableSetOf<String>()
-        val kept = StrictJson.objectNode().put("v", 2).also { it.putArray("pairs") }
+        val kept = emptyState()
+        val pending = mutableMapOf<String, Message>()
+        val confirmed = mutableSetOf<String>()
         list.forEach { item ->
             require(item is ObjectNode); StrictJson.fields(item, setOf("label", "confirmed", "pairing", "routes", "reserved", "inbox"), setOf("pending"))
             val label = StrictJson.string(item, "label"); require(Labels.storable(label) && labels.add(label))
@@ -308,9 +385,22 @@ class EndpointClient private constructor(private val store: EndpointStore, priva
             val pair = Pairing.parse(StrictJson.bytes(objectField(item, "pairing"))); require(pair.role == "app")
             val routes = item.get("routes"); require(routes.isNull || PairingProtocol.routes(routes, pair) == StrictJson.text(routes))
             setOf(pair.pair, pair.send.route, pair.receive.route, pair.send.token, pair.receive.token, pair.send.key, pair.receive.key).forEach { require(values.add(it)) }
-            validateEntry(item, pair)
-            if (item.get("confirmed").booleanValue()) (kept.get("pairs") as ArrayNode).add(item)
+            validateEntry(item, pair)?.let { pending[pair.pair] = it }
+            if (item.get("confirmed").booleanValue()) {
+                confirmed.add(pair.pair)
+                (kept.get("pairs") as ArrayNode).add(item)
+            }
         }
+        if (!node.has("history")) {
+            val history = node.putArray("history")
+            for (item in list) {
+                val pair = item["pairing"]["pair"].textValue()
+                for (row in item["inbox"]) history.addObject().put("pair", pair).put("mid", row["mid"].textValue()).put("unread", false)
+                pending[pair]?.let { appendOutgoing(node, pair, item["pending"]["mid"].textValue(), it) }
+            }
+        }
+        validateHistory(node, pending)
+        for (row in historyOf(node)) if (row["pair"].textValue() in confirmed) historyOf(kept).add(row)
         return kept
     }
     companion object {

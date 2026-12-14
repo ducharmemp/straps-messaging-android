@@ -23,6 +23,8 @@ class TaskNameTest {
     @Test fun rustVectors() {
         checked("v1", decode(legacy).json() == legacy["payload"])
         checked("v2", decode(titled).json() == titled["payload"])
+        val threaded = fixture("known-answer-v3.json")
+        checked("v3", decode(threaded).json() == threaded["payload"])
     }
 
     private fun header(version: String, direction: String) = """{"alg":"dir","enc":"A256GCM","v":$version,"pair":"${ctx.pair}","route":"${ctx.route}","mid":"${ctx.mid}","direction":"$direction"}"""
@@ -57,7 +59,7 @@ class TaskNameTest {
         checked("extra", !accepts("""{"text":"x","from":"a","extra":1}"""))
         checked("legacyFrom", !accepts(valid, "1"))
         checked("direction", !accepts(valid, direction = "app-to-editor"))
-        checked("version", listOf("0", "3", "2.0", "4294967298", "\"2\"").all { !accepts(valid, it) })
+        checked("version", listOf("0", "4", "2.0", "4294967298", "\"2\"").all { !accepts(valid, it) })
         checked("encodeDirection", runCatching { Codec.encode(key, Context(ctx.pair, ctx.route, ctx.mid, "app-to-editor"), Message("x", from = "a")) }.isFailure)
         checked("textLimit", !accepts(StrictJson.line(StrictJson.objectNode().put("from", "a").put("text", "x".repeat(8193)))))
         val h = header("2", ctx.direction)
@@ -65,6 +67,29 @@ class TaskNameTest {
         val overhead = seal(h, "").length
         val plaintextBytes = (65536 - overhead) * 3 / 4
         checked("compactLimit", accepts(valid.padEnd(plaintextBytes)) && !accepts(valid.padEnd(plaintextBytes + 1)))
+    }
+
+    @Test fun authenticatedThreadRules() {
+        val thread = "0123456789abcdef".repeat(2)
+        fun payload(id: String) = """{"text":"x","from":"a","thread_id":"$id"}"""
+        val valid = payload(thread)
+        checked("threadId", accepts(valid, "3"))
+        checked("threadFormat", listOf("", thread.drop(1), thread + "0", thread.uppercase(), "g".repeat(32)).none { accepts(payload(it), "3") })
+        checked("threadType", listOf("null", "1", "true").none { accepts("""{"text":"x","from":"a","thread_id":$it}""", "3") })
+        checked("threadMissing", !accepts(body("a"), "3"))
+        val untitled = """{"text":"x","thread_id":"$thread"}"""
+        checked("threadFrom", !accepts(untitled, "3") && !accepts("""{"text":"x","from":"","thread_id":"$thread"}""", "3"))
+        checked("threadVersion", !accepts(untitled, "1") && !accepts(valid, "2") && !accepts(valid, "4"))
+        checked("threadDirection", !accepts(valid, "3", "app-to-editor"))
+        checked("threadEncodeFrom", runCatching { Message("x", threadId = thread) }.isFailure)
+        val message = Message("x", ctx.mid, "a", thread)
+        val reverse = Context(ctx.pair, ctx.route, ctx.mid, "app-to-editor")
+        checked("threadEncodeDirection", runCatching { Codec.encode(key, reverse, message) }.isFailure)
+        val envelope = Codec.encode(key, ctx, message)
+        val protectedHeader = StrictJson.parse(Base64.getUrlDecoder().decode(envelope.substringBefore('.')))
+        checked("threadHeader", protectedHeader["v"].intValue() == 3 && !protectedHeader.has("thread_id") && !protectedHeader.has("from"))
+        val decoded = Codec.decode(key, ctx, envelope)
+        checked("threadReply", decoded.threadId == thread && decoded.replyTo == ctx.mid)
     }
 
     @Test fun receiveThenReopen() {

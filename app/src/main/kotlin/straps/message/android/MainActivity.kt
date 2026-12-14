@@ -9,19 +9,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
-import android.view.WindowInsets.Type
+import android.content.res.Configuration
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import straps.message.AppSecrets
 import straps.message.EndpointClient
 import straps.message.EndpointStore
 import straps.message.HttpSlots
-import straps.message.InboxEntry
+import straps.message.ChatEntry
 import straps.message.Message
 import straps.message.PairEntry
 import straps.message.PairingProtocol
@@ -50,11 +49,10 @@ class MainActivity : Activity() {
     }
     private lateinit var status: TextView
     private lateinit var inbox: LinearLayout
-    private lateinit var composer: EditText
+    private lateinit var messages: MessagesView
     private lateinit var importButton: Button
     private lateinit var pairButton: Button
     private val controls = mutableListOf<Button>()
-    private var replyTo: Pair<String, String>? = null
     private var busy = true
     private var ready = false
     @Volatile private var foreground = false
@@ -63,19 +61,16 @@ class MainActivity : Activity() {
     private var shownState: SessionState? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        if (dark) setTheme(android.R.style.Theme_Material_NoActionBar)
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
-        if (android.os.Build.VERSION.SDK_INT >= 35) {
-            val padding = layout.paddingBottom
-            layout.setOnApplyWindowInsetsListener { view, insets ->
-                val safe = insets.getInsets(Type.systemBars() or Type.displayCutout() or Type.ime())
-                view.setPadding(padding + safe.left, padding + safe.top, padding + safe.right, padding + safe.bottom)
-                insets
-            }
-        }
-        status = TextView(this).apply { text = "Opening private state" }
-        layout.addView(status)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        messages = MessagesView(this, dark, { perform { receiveAll() } }, { perform { retryAll() } }, ::submit, ::readMessages)
+        status = messages.status
+        status.text = "Opening private state"
+        inbox = messages.pairs
+        val layout = messages.settings
         pairButton = button(layout, "Pair with machine") { choosePairing() }
         importButton = button(layout, "Import pairing document") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -83,28 +78,8 @@ class MainActivity : Activity() {
                 type = "*/*"
             }, IMPORT)
         }
-        button(layout, "Refresh inbox") { perform { receiveAll() } }
-        button(layout, "Retry saved submission") { perform { retryAll() } }
-        val scroll = ScrollView(this)
-        inbox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(inbox)
-        layout.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        composer = EditText(this).apply {
-            hint = "Reply text"
-            minLines = 3
-            isSaveEnabled = false
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-        }
-        layout.addView(composer)
-        button(layout, "Send reply") {
-            val target = replyTo
-            if (target == null) status.text = "Select an inbox message to reply" else {
-                val text = composer.text.toString()
-                perform { client!!.send(target.first, Message(text, target.second)); "Reply submitted" }
-            }
-        }
-        setContentView(layout)
+        layout.addView(inbox)
+        setContentView(messages.root)
         controls.forEach { it.isEnabled = false }
         worker.execute {
             try {
@@ -133,6 +108,7 @@ class MainActivity : Activity() {
         if (restartRequired) showRestartRequired()
     }
     override fun onStop() {
+        messages.stop()
         foreground = false
         if (visible.get() === this) visible = java.lang.ref.WeakReference(null)
         confirmation?.dismiss()
@@ -143,13 +119,46 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
+    override fun onBackPressed() {
+        if (!messages.back()) super.onBackPressed()
+    }
+
+    private fun readMessages(pair: String, mids: Set<String>) {
+        worker.execute {
+            try { client!!.markRead(pair, mids) }
+            catch (_: Exception) { restartRequired = true; runOnUiThread { if (!isDestroyed) showRestartRequired() } }
+        }
+    }
+
+    private fun submit(target: ChatEntry, text: String) {
+        if (text.isBlank() || text.toByteArray().size > 8192 || '\u0000' in text) {
+            status.text = "Enter a reply of 1–8192 bytes without NUL"
+            return
+        }
+        perform {
+            val endpoint = client!!
+            val before = endpoint.history().size
+            try {
+                endpoint.send(target.pair, Message(text, target.mid))
+                "Reply submitted"
+            } finally {
+                if (endpoint.history().drop(before).any { it.outgoing && it.pair == target.pair && it.message.replyTo == target.mid }) {
+                    runOnUiThread { messages.sent(target) }
+                }
+            }
+        }
+    }
+
     private fun receiveAll(): String {
-        val failures = client!!.receive().filter { it.error != null }.map { result ->
+        val results = client!!.drain(20) { foreground && !restartRequired && !isDestroyed }
+        val failures = results.filter { it.error != null }.map { result ->
             val reason = (result.error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" }
                 ?: result.error!!.javaClass.simpleName
             "${result.label}: $reason"
         }
-        return if (failures.isEmpty()) "Refresh finished" else "Refresh finished with errors\n" + failures.joinToString("\n")
+        if (failures.isNotEmpty()) return failures.joinToString("\n")
+        return if (results.filter { it.entry != null }.groupingBy { it.pair }.eachCount().values.any { it >= 20 })
+            "Refresh again to check for more messages" else "Refresh finished"
     }
 
     private fun retryAll(): String {
@@ -160,7 +169,7 @@ class MainActivity : Activity() {
     }
 
     private fun button(layout: LinearLayout, label: String, action: () -> Unit): Button = Button(this).apply {
-        text = label
+        messages.style(this, label)
         setOnClickListener { if (!busy && !restartRequired && this@MainActivity.foreground) action() }
         controls.add(this)
         layout.addView(this)
@@ -171,6 +180,7 @@ class MainActivity : Activity() {
         if (session != null) { status.text = "Finish or cancel the pairing first"; return }
         busy = true
         controls.forEach { it.isEnabled = false }
+        messages.locked = true
         status.text = "Working"
         worker.execute {
             try {
@@ -185,10 +195,10 @@ class MainActivity : Activity() {
 
     private fun update(message: String) {
         val endpoint = client
-        val snapshot: Pair<List<PairEntry>, List<InboxEntry>>? = if (restartRequired || endpoint == null) null else try {
+        val snapshot: Pair<List<PairEntry>, List<ChatEntry>>? = if (restartRequired || endpoint == null) null else try {
             val pairs = endpoint.pairs()
             require(pairs.all { it.pairing.role == "app" })
-            pairs to endpoint.inbox()
+            pairs to endpoint.history()
         } catch (_: Exception) {
             restartRequired = true
             null
@@ -211,17 +221,8 @@ class MainActivity : Activity() {
             consumeCode()
             inbox.removeAllViews()
             pairs.filter { it.confirmed }.forEach { pair -> pairHeader(pair) }
-            snapshot?.second.orEmpty().forEach { entry ->
-                val title = entry.message.from ?: "Untitled task"
-                inbox.addView(TextView(this).apply { text = "Machine: ${entry.label}" })
-                inbox.addView(TextView(this).apply { text = "From: $title\n${entry.message.text}"; setTextIsSelectable(true) })
-                inbox.addView(Button(this).apply {
-                    text = "Reply"
-                    setOnClickListener {
-                        if (!busy && !restartRequired) { replyTo = entry.pair to entry.mid; composer.hint = "Reply to $title"; composer.requestFocus() }
-                    }
-                })
-            }
+            messages.locked = !ready
+            messages.update(snapshot?.second.orEmpty(), confirmed)
         }
     }
 
@@ -229,13 +230,13 @@ class MainActivity : Activity() {
         val routes = pair.routes
         val check = routes?.let { PairingProtocol.approvalCheck(it) }
         val checkLine = check?.let { "\nCheck value: $it" }.orEmpty()
-        inbox.addView(TextView(this).apply { text = "${pair.label}\n${pair.pairing.origin}\nPair ${pair.pairing.pair}$checkLine"; setTextIsSelectable(true) })
+        inbox.addView(messages.machine("${pair.label}\n${pair.pairing.origin}\nPair ${pair.pairing.pair}$checkLine"))
         if (routes != null && check != null) inbox.addView(Button(this).apply {
-            text = "Approve on relay"
+            messages.style(this, "Approve on relay")
             setOnClickListener { if (!busy && !restartRequired) approve(PairingProtocol.approvalLink(pair.pairing.origin, routes), check) }
         })
         inbox.addView(Button(this).apply {
-            text = "Remove"
+            messages.style(this, "Remove")
             setOnClickListener {
                 if (busy || restartRequired || confirmation != null) return@setOnClickListener
                 confirmation = secure(AlertDialog.Builder(this@MainActivity)
@@ -445,7 +446,7 @@ class MainActivity : Activity() {
     private fun showRestartRequired() {
         ready = false
         controls.forEach { it.isEnabled = false }
-        composer.isEnabled = false
+        messages.clear()
         inbox.removeAllViews()
         confirmation?.dismiss()
         confirmation = null

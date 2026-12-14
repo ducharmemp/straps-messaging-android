@@ -88,25 +88,33 @@ class Context(val pair: String, val route: String, val mid: String, val directio
     }
 }
 
-class Message(val text: String, val replyTo: String? = null, val from: String? = null) {
+class Message @JvmOverloads constructor(val text: String, val replyTo: String? = null, val from: String? = null, val threadId: String? = null) {
     init {
         require(StrictJson.utf8(text).size <= 8192)
         replyTo?.let { id(it) }
         from?.let { require(StrictJson.utf8(it).size in 1..8192 && it.none { ch -> ch.code < 32 || ch.code == 127 }) }
+        threadId?.let { require(from != null); id(it) }
     }
 
     fun json(): ObjectNode = StrictJson.objectNode().put("text", text).also { node ->
         replyTo?.let { node.put("reply_to", it) }
         from?.let { node.put("from", it) }
+        threadId?.let { node.put("thread_id", it) }
     }
 
     companion object {
-        fun parse(node: ObjectNode, titled: Boolean): Message {
-            val required = if (titled) setOf("text", "from") else setOf("text")
+        fun parse(node: ObjectNode, titled: Boolean, threaded: Boolean = false): Message {
+            require(!threaded || titled)
+            val required = when {
+                threaded -> setOf("text", "from", "thread_id")
+                titled -> setOf("text", "from")
+                else -> setOf("text")
+            }
             StrictJson.fields(node, required, setOf("reply_to"))
             return Message(StrictJson.string(node, "text"),
                 if (node.has("reply_to")) StrictJson.string(node, "reply_to") else null,
-                if (titled) StrictJson.string(node, "from") else null)
+                if (titled) StrictJson.string(node, "from") else null,
+                if (threaded) StrictJson.string(node, "thread_id") else null)
         }
     }
 }
@@ -122,7 +130,12 @@ object Codec {
         require(message.from == null || context.direction == "editor-to-app")
         val plaintext = StrictJson.bytes(message.json())
         require(plaintext.size <= 49152)
-        val header = JWEHeader.Builder(JWEAlgorithm.DIR, EncryptionMethod.A256GCM).customParam("v", if (message.from == null) 1 else 2)
+        val version = when {
+            message.threadId != null -> 3
+            message.from != null -> 2
+            else -> 1
+        }
+        val header = JWEHeader.Builder(JWEAlgorithm.DIR, EncryptionMethod.A256GCM).customParam("v", version)
             .customParam("pair", context.pair).customParam("route", context.route)
             .customParam("mid", context.mid).customParam("direction", context.direction).build()
         val jwe = JWEObject(header, Payload(plaintext))
@@ -139,7 +152,8 @@ object Codec {
         for (field in setOf("pair", "route", "mid", "direction")) require(header.get(field) == expected.get(field))
         val plaintext = jwe.payload.toBytes()
         require(plaintext.size <= 49152)
-        return Message.parse(StrictJson.parse(plaintext), header.get("v").intValue() == 2)
+        val version = header.get("v").intValue()
+        return Message.parse(StrictJson.parse(plaintext), titled = version >= 2, threaded = version == 3)
     }
 
     private fun segment(text: String): ByteArray {
@@ -161,7 +175,7 @@ object Codec {
         require(StrictJson.string(header, "alg") == "dir" && StrictJson.string(header, "enc") == "A256GCM")
         val version = header.get("v")
         require(version.isIntegralNumber && version.canConvertToInt())
-        require(version.intValue() == 1 || (version.intValue() == 2 && StrictJson.string(header, "direction") == "editor-to-app"))
+        require(version.intValue() == 1 || (version.intValue() in 2..3 && StrictJson.string(header, "direction") == "editor-to-app"))
         Context(StrictJson.string(header, "pair"), StrictJson.string(header, "route"),
             StrictJson.string(header, "mid"), StrictJson.string(header, "direction"))
         return header
