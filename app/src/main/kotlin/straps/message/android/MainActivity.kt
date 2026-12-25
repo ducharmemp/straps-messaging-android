@@ -60,6 +60,25 @@ class MainActivity : Activity() {
     private var confirmation: AlertDialog? = null
     private var sessionDialog: AlertDialog? = null
     private var shownState: SessionState? = null
+    private var polling = false
+    private val poll = object : Runnable {
+        override fun run() {
+            if (!foreground || isDestroyed || restartRequired) return
+            status.postDelayed(this, 5000)
+            if (!ready || busy || polling || session != null || confirmation != null || !messages.canPoll()) return
+            polling = true
+            worker.execute {
+                try {
+                    val report = receiveAll()
+                    update(report, automatic = true)
+                } catch (failure: Exception) {
+                    update("Refresh failed (${failure.javaClass.simpleName})", automatic = true)
+                } finally {
+                    runOnUiThread { polling = false }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
@@ -103,12 +122,14 @@ class MainActivity : Activity() {
         consumeImport()
         consumeCode()
         renderSession()
+        status.postDelayed(poll, 1000)
     }
     override fun onResume() {
         super.onResume()
         if (restartRequired) showRestartRequired()
     }
     override fun onStop() {
+        status.removeCallbacks(poll)
         messages.stop()
         foreground = false
         if (visible.get() === this) visible = java.lang.ref.WeakReference(null)
@@ -139,7 +160,15 @@ class MainActivity : Activity() {
         }
         perform {
             val endpoint = client!!
-            val before = endpoint.history().size
+            val history = endpoint.history()
+            val before = history.size
+            if (outgoing.threadId != null && text.startsWith(SessionEvents.ANSWER)) {
+                val key = Conversations.sessionKey(outgoing.pair, outgoing.threadId)
+                val thread = Conversations.group(history, endpoint.sessions())[key] ?: return@perform "Request unavailable"
+                if (outgoing.replyTo == null || thread.events.keys.none { thread.prompt(it)?.request == outgoing.replyTo }) {
+                    return@perform "Request closed"
+                }
+            }
             try {
                 endpoint.send(outgoing.pair, Message(text, outgoing.replyTo, threadId = outgoing.threadId))
                 if (outgoing.threadId == null) "Reply submitted" else "Message submitted"
@@ -196,7 +225,7 @@ class MainActivity : Activity() {
 
     private fun refresh() = runOnUiThread { if (!busy) { val text = status.text.toString(); worker.execute { update(text) } } }
 
-    private fun update(message: String) {
+    private fun update(message: String, automatic: Boolean = false) {
         val endpoint = client
         val snapshot: Triple<List<PairEntry>, List<ChatEntry>, List<SessionEntry>>? = if (restartRequired || endpoint == null) null else try {
             val pairs = endpoint.pairs()
@@ -210,6 +239,13 @@ class MainActivity : Activity() {
             if (isDestroyed) return@runOnUiThread
             if (restartRequired) {
                 showRestartRequired()
+                return@runOnUiThread
+            }
+            if (automatic) {
+                if (!busy && session == null && messages.canPoll() && snapshot != null) {
+                    messages.refresh(snapshot.second, snapshot.third)
+                    if (message != "Refresh finished") status.text = message
+                }
                 return@runOnUiThread
             }
             ready = snapshot != null

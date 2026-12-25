@@ -39,6 +39,9 @@ internal class MessagesView(
     private var managing = false
     private var paired = false
     private var sheet: Dialog? = null
+    private var reviewing: Pair<ConversationKey, String>? = null
+    private var historySize = 0
+    private var roster = emptyList<SessionEntry>()
     private val paper = Color.parseColor(if (dark) "#101B20" else "#F7F7F2")
     private val surface = Color.parseColor(if (dark) "#203238" else "#FFFFFF")
     private val ink = Color.parseColor(if (dark) "#F6FAFA" else "#152B33")
@@ -92,8 +95,9 @@ internal class MessagesView(
     }
     private val send = action("↑", "send", "Send message") {
         val k = selected ?: return@action
-        val outgoing = Conversations.compose(k.pair, offered, target(), composer.text.toString(), System.currentTimeMillis())
+        val outgoing = Conversations.compose(k.pair, offered, target(), composer.text.toString(), System.currentTimeMillis(), threads[k]?.events?.isNotEmpty() == true)
         if (outgoing != null) submit(outgoing)
+        else if (SessionEvents.reserved(composer.text.toString())) status.text = "Reserved message prefix"
         else if (offered != null) status.text = "The session list is more than 2 hours old; refresh before sending"
     }.apply { background = shape(teal, 24); setTextColor(Color.WHITE) }
     private val dock = column()
@@ -161,18 +165,32 @@ internal class MessagesView(
         if (!restoreScroll) draft.scroll = scroll.scrollY.takeIf { it + scroll.height < body.height - dp(8) }
     }
     fun sent(outgoing: Outgoing) {
+        if (outgoing.text.startsWith(SessionEvents.ANSWER)) { sheet?.dismiss(); return }
         val k = outgoing.threadId?.let { Conversations.sessionKey(outgoing.pair, it) } ?: inbound[outgoing.pair to outgoing.replyTo] ?: return
         drafts.remove(k)
         if (selected == k) { composer.setText(""); scroll.scrollTo(0, body.height) }
     }
+    fun canPoll() = paired && !managing
+    fun refresh(history: List<ChatEntry>, sessions: List<SessionEntry>) {
+        if (historySize != history.size || roster != sessions) update(history, sessions, paired)
+    }
     fun update(history: List<ChatEntry>, sessions: List<SessionEntry>, confirmed: Boolean) {
+        val focus = composer.hasFocus()
+        val cursor = composer.selectionStart
+        historySize = history.size
+        roster = sessions
         remember()
         paired = confirmed
         inbound = Conversations.inbound(history)
         threads = Conversations.group(history, sessions, inbound)
         drafts.keys.retainAll(threads.keys)
         if (selected !in threads) selected = null
+        reviewing?.let { (k, mid) -> if (threads[k]?.prompt(mid) == null) sheet?.dismiss() }
         render()
+        if (focus && composer.parent != null) {
+            composer.requestFocus()
+            composer.setSelection(cursor.coerceIn(0, composer.length()))
+        }
     }
     fun clear() {
         locked = true; sheet?.dismiss(); drafts.clear(); unreadBubbles.clear(); threads = emptyMap(); selected = null
@@ -224,13 +242,13 @@ internal class MessagesView(
         val query = search.text.toString().trim()
         for ((k, conversation) in threads) {
             if (conversation.title().contains(query, true) || conversation.label().contains(query, true) ||
-                conversation.rows.any { it.message.text.contains(query, true) })
+                conversation.rows.any { conversation.display(it).contains(query, true) })
                 body.addView(summary(k, conversation))
         }
         if (body.childCount == 0) {
             val prompt = when {
                 threads.isNotEmpty() -> "No matching conversations"
-                paired -> "Tap refresh to check for messages."
+                paired -> "Waiting for messages. Tap refresh to check now."
                 else -> "Pair your editor to start receiving messages."
             }
             body.addView(label(prompt, 17, muted).apply { pad(16, 40); gravity = Gravity.CENTER })
@@ -242,9 +260,9 @@ internal class MessagesView(
         val preview = when {
             draft.isNotEmpty() -> "Draft: $draft"
             latest == null -> conversation.listing().orEmpty()
-            latest.pending -> "Pending: ${latest.message.text}"
-            latest.outgoing -> "You: ${latest.message.text}"
-            else -> latest.message.text
+            latest.pending -> "Pending: ${conversation.display(latest)}"
+            latest.outgoing -> "You: ${conversation.display(latest)}"
+            else -> conversation.display(latest)
         }
         tag = "thread:${conversation.incoming()?.mid ?: latest?.mid ?: k.id}"; pad(4, 14)
         val name = conversation.title()
@@ -281,7 +299,34 @@ internal class MessagesView(
         unreadBubbles.keys.removeAll(visible)
         val conversation = threads.getValue(k)
         threads = threads + (k to conversation.copy(rows = conversation.rows.map { if (it.unread && it.mid in visible) it.copy(unread = false) else it }))
-        read(k.pair, visible)
+        read(k.pair, visible.flatMap { conversation.sources[it] ?: setOf(it) }.toSet())
+    }
+    private fun review(k: ConversationKey, entry: ChatEntry) {
+        val conversation = threads[k] ?: return
+        val prompt = conversation.prompt(entry.mid) ?: return
+        val content = column().apply {
+            pad(16, 16)
+            addView(label("${conversation.label()} · ${conversation.title()}", 16, accent, true))
+            addView(label(conversation.display(entry)).apply { setTextIsSelectable(true) })
+        }
+        fun answer(index: Int? = null, text: String? = null) {
+            if (selected != k || threads[k]?.prompt(entry.mid) != prompt) return
+            val outgoing = prompt.answer(entry, index, text)
+            if (outgoing == null || outgoing.text.toByteArray().size > 8192) {
+                content.addView(label("Enter a nonblank answer that fits in an 8192-byte message."))
+            } else submit(outgoing)
+        }
+        prompt.choices.forEachIndexed { i, choice ->
+            content.addView(action("${i + 1}. $choice", "choice:${i + 1}") { answer(i + 1) })
+        }
+        if (prompt.free) {
+            val input = field("Answer…").apply { inputType = inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
+            content.addView(input)
+            content.addView(action("Send answer", "answer") { answer(text = input.text.toString()) })
+        }
+        reviewing = k to entry.mid
+        showSheet(content)
+        sheet?.setOnDismissListener { reviewing = null }
     }
     private fun timeline(k: ConversationKey, conversation: Conversation) {
         val entries = conversation.rows
@@ -291,9 +336,14 @@ internal class MessagesView(
             val bubble = column().apply {
                 background = shape(if (out) teal else surface); pad(15, 10)
                 if (out) originals[entry.message.replyTo]?.let {
-                    addView(label("↪ ${it.message.text}", 13, Color.rgb(195, 242, 232)).clip())
+                    addView(label("↪ ${conversation.display(it)}", 13, Color.rgb(195, 242, 232)).clip())
                 }
-                addView(label(entry.message.text, 16, if (out) Color.WHITE else ink).apply { setTextIsSelectable(true) })
+                addView(label(conversation.display(entry), 16, if (out) Color.WHITE else ink).apply { setTextIsSelectable(true) })
+                if (!out && conversation.prompt(entry.mid) != null) {
+                    addView(action("Review and answer", "review:${entry.mid}") { review(k, entry) }.apply {
+                        isEnabled = threads.none { (id, c) -> id.pair == k.pair && c.rows.any { it.pending } }
+                    })
+                }
             }
             val line = column().apply {
                 gravity = if (out) Gravity.END else Gravity.START
@@ -324,7 +374,7 @@ internal class MessagesView(
     }
     private fun showQuote() {
         quote.visibility = if (target() == null) View.GONE else View.VISIBLE
-        quote.text = "↪ ${target()?.message?.text.orEmpty()}"
+        quote.text = "↪ ${target()?.let { threads[selected]?.display(it) }.orEmpty()}"
         quote.setOnClickListener {
             drafts[selected]?.apply { mid = null; explicit = false }
             showQuote()

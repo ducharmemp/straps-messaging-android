@@ -48,6 +48,38 @@ class ConversationsTest {
         checked("composeNothing", Conversations.compose(pair, null, null, "hi", now) == null)
     }
 
+    @Test fun sessionEvents() {
+        val request = mid(9)
+        fun chunk(n: Int, part: Int, data: String, id: String = mid(8), total: Int = 2, threadId: String = thread): ChatEntry {
+            val body = StrictJson.objectNode().put("id", id).put("part", part).put("total", total).put("data", data)
+            return incoming(n, Message("STRAPS/1 " + StrictJson.line(body), from = "Task", threadId = threadId))
+        }
+        val first = chunk(1, 1, """{"kind":"permission","text":"Review 🔎","choices":["Yes","No"],""")
+        val second = chunk(2, 2, """"request":"$request"}""").copy(unread = true)
+        fun groups(vararg rows: ChatEntry) = Conversations.group(rows.toList(), emptyList())
+        checked("eventIncomplete", groups(first).isEmpty())
+        checked("eventThread", groups(first, second.copy(message = Message(second.message.text, from = "Task", threadId = listed))).isEmpty())
+        checked("eventPair", groups(first, second.copy(pair = listed)).isEmpty())
+        checked("eventConflict", groups(first, second, chunk(3, 2, "bad")).isEmpty())
+        val group = groups(second, first, first.copy(mid = mid(3))).values.single()
+        val entry = group.rows.single()
+        checked("eventText", group.display(entry) == "permission: Review 🔎")
+        checked("eventUnread", entry.unread && group.sources[entry.mid] == setOf(mid(1), mid(2), mid(3)))
+        val permission = requireNotNull(group.prompt(entry.mid))
+        val answer = requireNotNull(permission.answer(entry, index = 2))
+        checked("eventDecision", answer == Outgoing(pair, request, thread, """STRAPS-ANSWER/1 {"index":2}"""))
+        checked("eventChoiceOnly", permission.answer(entry, value = "Yes") == null && permission.answer(entry, index = 3) == null)
+        val sent = outgoing(4, Message(answer.text, request, threadId = thread, seq = 1, sentAt = now))
+        val answered = groups(first, second, sent).values.single()
+        checked("eventAnswered", answered.prompt(first.mid) == null && answered.display(sent) == "Answer: No")
+        val closed = chunk(5, 1, """{"kind":"closed","request":"$request","text":"Done"}""", mid(7), 1)
+        checked("eventClosed", groups(closed, first, second).values.single().prompt(first.mid) == null)
+        val question = chunk(6, 1, """{"kind":"question","request":"$request","text":"Name?","free":true}""", mid(6), 1)
+        val free = groups(question).values.single().prompt(question.mid)
+        checked("eventFree", free?.answer(question, value = "A\nB")?.text == """STRAPS-ANSWER/1 {"text":"A\nB"}""")
+        checked("eventUnlisted", Conversations.compose(pair, null, entry, "chat", now, true) == Outgoing(pair, entry.mid, thread, "chat"))
+        checked("eventReserved", Conversations.compose(pair, null, entry, answer.text, now, true) == null)
+    }
     @Test fun liveWindow() {
         val hour = Conversations.HOUR_MS
         fun live(age: Long) = Conversations.live(session(listed, "x", age), now)

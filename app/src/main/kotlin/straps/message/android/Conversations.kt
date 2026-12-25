@@ -7,7 +7,16 @@ internal data class Outgoing(val pair: String, val replyTo: String?, val threadI
 
 internal data class ConversationKey(val pair: String, val id: String)
 
-internal data class Conversation(val rows: List<ChatEntry>, val session: SessionEntry?) {
+internal data class Conversation(
+    val rows: List<ChatEntry>, val session: SessionEntry?, val events: Map<String, SessionEvent> = emptyMap(),
+    val sources: Map<String, Set<String>> = emptyMap(), val dismissed: Set<String> = emptySet()
+) {
+    fun prompt(mid: String) = events[mid]?.takeIf { it.kind in setOf("permission", "question") && it.request != null && it.request !in dismissed }
+    fun display(row: ChatEntry): String {
+        if (!row.outgoing) return events[row.mid]?.let { "${it.kind}: ${it.text}" } ?: row.message.text
+        if (row.message.version != 4 || !row.message.text.startsWith(SessionEvents.ANSWER)) return row.message.text
+        return SessionEvents.answerLabel(row.message.text, events.values.firstOrNull { it.request == row.message.replyTo && it.kind != "closed" })
+    }
     fun incoming() = rows.lastOrNull { !it.outgoing }
     fun title() = session?.title ?: incoming()?.let { it.message.from ?: "Untitled task" }
         ?: if (rows.any { it.message.threadId != null }) "Unlisted session" else "Saved reply"
@@ -34,13 +43,16 @@ internal object Conversations {
             grouped.getOrPut(k) { mutableListOf() }.add(entry)
         }
         val listed = sessions.associateBy { sessionKey(it.pair, it.threadId) }
-        return grouped.mapValues { Conversation(it.value.asReversed(), listed[it.key]) } +
+        return grouped.mapValues { SessionEvents.conversation(it.value.asReversed()).copy(session = listed[it.key]) }
+            .filterValues { it.rows.isNotEmpty() || it.session != null } +
             listed.filterKeys { it !in grouped }.mapValues { Conversation(emptyList(), it.value) }
     }
 
     fun live(session: SessionEntry, now: Long) = now - session.listedAt in -DAY_MS until LIVE_MS
 
-    fun compose(pair: String, offered: SessionEntry?, target: ChatEntry?, text: String, now: Long): Outgoing? = when {
+    fun compose(pair: String, offered: SessionEntry?, target: ChatEntry?, text: String, now: Long, mirrored: Boolean = false): Outgoing? = when {
+        SessionEvents.reserved(text) -> null
+        mirrored && target?.message?.threadId != null -> Outgoing(pair, target.mid, target.message.threadId, text)
         offered != null -> if (live(offered, now)) Outgoing(pair, target?.mid, offered.threadId, text) else null
         target != null -> Outgoing(target.pair, target.mid, null, text)
         else -> null

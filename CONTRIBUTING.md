@@ -15,7 +15,7 @@ nix shell "$ref#jdk17" -c bash gradlew --no-daemon -c compile.settings.gradle cl
 for f in pairing-known-answer known-answer known-answer-v2 known-answer-v3 known-answer-v4 known-answer-v5; do cmp checks/src/test/resources/$f.json "$MESSAGING/rust/tests/fixtures/$f.json"; done
 ```
 
-Require `BUILD SUCCESSFUL` and no output from the `cmp` loop. `-Dprotocol.fixtures` names the Rust fixture directory. The `pairingFixtureCopy` and `messageFixtureCopy` checks fail when a copy differs and report that they skipped when the property is unset. Pass `-Dcounterfactual=NAME` to the same Gradle command to invert a JVM check. Require a failure at the named assertion. Repeat without the property and require a passing result.
+Require `BUILD SUCCESSFUL` and no output from the `cmp` loop. `-Dprotocol.fixtures` names the Rust fixture directory. The `pairingFixtureCopy` and `messageFixtureCopy` checks fail when a copy differs and report that they skipped when the property is unset. `.github/workflows/ci.yml` runs these two commands on each push and pull request, against the default branch of straps-messaging. It builds no APK and runs no emulator. Pass `-Dcounterfactual=NAME` to the same Gradle command to invert a JVM check. Require a failure at the named assertion. Repeat without the property and require a passing result.
 
 | Check | `NAME` |
 | --- | --- |
@@ -28,6 +28,7 @@ Require `BUILD SUCCESSFUL` and no output from the `cmp` loop. `-Dprotocol.fixtur
 | Session lists (v5) | `v5RoundtripFull`, `v5FixedSize`, `decodeRejectsV5`, `rosterRejectsV1` to `rosterRejectsV4`, `v5AcceptsRaw`, `rosterRejectsFullSizeV1toV4`, `v5AppDirectionHeader`, and `v5Rejects` or `v5BuildRejects` followed by a case name in `authenticatedRosterRules` |
 | Session history | `historySeq`, `historySeqRetry`, `historySeqIncrease`, `historySeqPreset`, `historyPlainNoSeq`, `historySavedV4`, `historyV4RowValid`, `historyV4RowSentAt`, `historyV4RowFrom`, `historyV4RowSeq`, `historyOversize`, `rosterForeground`, `rosterStored`, `rosterNewerOnly`, `rosterReplaced`, `rosterUnsupported404`, `rosterUnsupported405`, `rosterError`, `rosterInvalid`, `rosterEqualKept`, `rosterContentType`, `rosterMessageId`, `rosterOversize`, `rosterErrorSkipped`, `rosterErrorCleared`, `rosterReopen`, `rosterAheadReplaced`, `rosterAheadKept`, `rosterRemove`, `rosterStateValid`, `rosterStateTitle`, `rosterStateId`, `rosterStateDuplicate`, `rosterStateMember`, `rosterStateType`, `rosterStateInbox` |
 | Conversations | `groupV4ByThread`, `groupReplyByTarget`, `groupZeroRows`, `groupSessionTitle`, `groupUnlisted`, `groupOrder`, `groupSavedReply`, `composeV4`, `composeV4NoQuote`, `composeExpired`, `composeV1`, `composeNothing`, `liveFresh`, `liveOld`, `liveAhead`, `listingText` |
+| Session events | `eventIncomplete`, `eventThread`, `eventPair`, `eventConflict`, `eventText`, `eventUnread`, `eventDecision`, `eventChoiceOnly`, `eventAnswered`, `eventClosed`, `eventFree`, `eventUnlisted`, `eventReserved` |
 | History | `historyOrder`, `historyRead`, `historyThread`, `historyRemove`, `historyPending`, `historyRetry`, `historyReservation`, `historyMigration`, `historyMissing`, `historyMismatch`, `historyFlag`, `historyLimit`, `historyError`, `historyForeground` |
 
 ## Disposable emulator instrumentation

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  NIXPKGS_REF: github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ducharmemp/straps-messaging
+          path: .messaging
+      - uses: cachix/install-nix-action@v31
+      - name: Run JVM checks
+        run: |
+          JAVA_HOME="$(nix eval --raw "$NIXPKGS_REF#jdk17.outPath")"
+          export JAVA_HOME
+          nix shell "$NIXPKGS_REF#jdk17" -c bash gradlew --no-daemon -c compile.settings.gradle clean test -Dprotocol.fixtures="$GITHUB_WORKSPACE/.messaging/rust/tests/fixtures"
+      - name: Compare protocol fixtures
+        run: |
+          for name in pairing-known-answer known-answer known-answer-v2 known-answer-v3 known-answer-v4 known-answer-v5; do
+            cmp "checks/src/test/resources/$name.json" ".messaging/rust/tests/fixtures/$name.json"
+          done
