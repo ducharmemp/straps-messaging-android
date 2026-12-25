@@ -22,6 +22,7 @@ internal data class Conversation(
         return SessionEvents.answerLabel(row.message.text, events.values.firstOrNull { it.request == row.message.replyTo && it.kind != "closed" })
     }
     fun kind(row: ChatEntry) = if (row.outgoing) null else events[row.mid]?.kind
+    fun markdown(row: ChatEntry) = kind(row) in setOf("assistant", "agent")
     fun mine(row: ChatEntry) = row.outgoing || kind(row) == "user"
     fun heading(row: ChatEntry) = when (kind(row)) {
         "agent" -> "Agent"

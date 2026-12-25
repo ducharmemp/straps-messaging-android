@@ -2,11 +2,14 @@ package straps.message.android
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
 import android.os.Build
 import android.text.Editable
 import android.text.InputType
@@ -54,6 +57,8 @@ internal class MessagesView(
     private val mint = Color.parseColor(if (dark) "#173F40" else "#D2F7EB")
     private val indigo = Color.rgb(80, 65, 182)
     private val colors = listOf("#7051B5", "#156A84", "#A44951", "#126956", "#924975").map { Color.parseColor(it) }
+    private val markdown = MarkdownBlocks(activity, ink, accent, lavender, ::showLink)
+    private val parsed = mutableMapOf<String, List<Block>>()
     private fun dp(n: Int) = (n * activity.resources.displayMetrics.density + 0.5f).toInt()
     private fun shape(color: Int, radius: Int = 18) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun pressable(color: Int, radius: Int = 18) = RippleDrawable(
@@ -226,7 +231,7 @@ internal class MessagesView(
         }
     }
     fun clear() {
-        locked = true; sheet?.dismiss(); drafts.clear(); unreadBubbles.clear(); threads = emptyMap(); selected = null
+        locked = true; sheet?.dismiss(); drafts.clear(); parsed.clear(); unreadBubbles.clear(); threads = emptyMap(); selected = null
         drawer.removeAllViews(); expanded = null; families = Families(threads)
         composer.setText(""); body.removeAllViews(); dock.removeAllViews(); header.removeAllViews(); search.visibility = View.GONE
     }
@@ -380,6 +385,16 @@ internal class MessagesView(
             show(); window!!.setGravity(Gravity.BOTTOM); window!!.setLayout(-1, -2)
         }
     }
+    private fun showLink(destination: String) = showSheet(column().apply {
+        pad(16, 16)
+        addView(label(destination, 16).apply { tag = "destination"; setTextIsSelectable(true) })
+        addView(action("Open in browser", "open-link") {
+            sheet?.dismiss()
+            val view = Intent(Intent.ACTION_VIEW, Uri.parse(destination).normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE)
+            try { activity.startActivity(view) }
+            catch (_: ActivityNotFoundException) { status.text = "No browser can open this link" }
+        })
+    })
     private fun switcher() {
         remember()
         showSheet(column().apply {
@@ -426,6 +441,7 @@ internal class MessagesView(
     private fun timeline(k: ConversationKey, conversation: Conversation) {
         subagents(k)
         val entries = conversation.rows
+        parsed.keys.retainAll(entries.map { conversation.display(it) }.toSet())
         val originals = entries.filterNot { it.outgoing }.associateBy { it.mid }
         for (entry in entries) {
             val out = entry.outgoing
@@ -450,11 +466,16 @@ internal class MessagesView(
                     }, -2, -2)
                 }
                 val text = conversation.display(entry)
-                if (text.isNotEmpty()) addView(label(text, 16, if (mine) Color.WHITE else ink).apply {
+                if (text.isNotEmpty() && conversation.markdown(entry)) {
+                    parsed.getOrPut(text) { Markdown.parse(text) }.forEachIndexed { i, block ->
+                        val speaker = if (i == 0 && kind == "assistant") "Assistant: " else null
+                        val gap = if (i > 0) 8 else if (heading != null) 5 else 0
+                        addView(markdown.view(block, speaker), LayoutParams(-2, -2).apply { topMargin = dp(gap) })
+                    }
+                } else if (text.isNotEmpty()) addView(label(text, 16, if (mine) Color.WHITE else ink).apply {
                     setTextIsSelectable(true); setLineSpacing(0f, 1.08f)
                     if (heading != null) setPadding(0, dp(5), 0, 0)
                     if (mine) contentDescription = "You: $text"
-                    else if (kind == "assistant") contentDescription = "Assistant: $text"
                 })
                 if (!out && conversation.prompt(entry.mid) != null) {
                     addView(action("Review and answer", "review:${entry.mid}") { review(k, entry) }.apply {

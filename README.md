@@ -2,7 +2,7 @@
 
 straps-messaging-android is the Android app for [straps-messaging](https://github.com/ducharmemp/straps-messaging); the phone shows it as Straps Messages. It shows messages from Straps agents, sends your replies, and pairs with up to 16 machines. [Straps](https://github.com/ducharmemp/straps) runs a coding agent inside Neovim; with straps-messaging, the agent can send you updates and ask you questions while you are away from the editor.
 
-The app checks for messages in the background once you confirm a machine. Open **⋮ → Machines** to change refresh settings and enable notifications. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page in the browser. It encrypts the endpoint snapshot with a key held in the Android keystore (AndroidKeyStore). It makes no paid API calls.
+The app checks for messages in the background once you confirm a machine. Open **⋮ → Machines** to change refresh settings and enable notifications. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page, and links you choose to open, in the browser. It encrypts the endpoint snapshot with a key held in the Android keystore (AndroidKeyStore). It makes no paid API calls.
 
 ## Requirements
 
@@ -60,6 +60,19 @@ Tap the task name at the top to switch conversations, or `←` to return to Mess
 v1, v2 and v3 are versions of the [message protocol](https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md#message-protocol-v1). Version 1 displays `Untitled task`. Versions 2 and 3 carry the session title in the encrypted `from` field (1–8192 UTF-8 bytes without U+0000–U+001F or U+007F). Each v1 or v2 message starts a separate conversation because neither version carries a thread ID.
 
 The app groups v3 messages, and the v4 messages you send to a session, into conversations by pair and encrypted `thread_id`. The Neovim extension derives a session's `thread_id` from its transcript's path, so reopening a saved transcript continues its conversation. An ephemeral session, a session that messages the phone before its transcript is on disk, and a buffer whose path ID another session buffer already holds get a random 16-byte ID. A buffer keeps its first ID while it exists: the ID stays the same when you rename the session, and when Straps continues a long session in a new transcript file in the same buffer. Reopening that new transcript later starts a new conversation. The latest incoming message in a conversation supplies its title, unless the session is on a session list (see [Session list](#session-list)).
+
+### Markdown
+
+The app renders Markdown in assistant and agent messages: headings, bold, italic, strikethrough, lists, quotes, code, tables and links. Long press to select text within one block. Swipe a code block or table sideways to read long lines. The block returns to its left edge when the app redraws the conversation: after a new message, a session list change, a send, a retry or a tap on Refresh inbox, and when you reopen the conversation or return to the app.
+
+**Permission requests, questions, closed requests and messages sent with `:MessengerSend` show the exact text the editor sent.** Your own messages, conversation previews, reply quotes and search also use the source text.
+
+- Tap an underlined link to see its full destination, then tap Open in browser. Only `http` and `https` links with printable ASCII destinations open. The app shows other destinations in parentheses after the link text.
+- The app does not download images. An image with an `http` or `https` destination appears as a link with its description, or with its destination when it has no description. An image inside an `http` or `https` link opens that link's destination.
+- HTML tags appear as text.
+- The app counts table cells from the start of the message. The table that takes the count past 500, and each later table, appears as source text. A table also appears as source text when a row has more cells than the header. In a message with a table of more than 10,000 cells, table rows appear as ordinary text.
+- A message appears as source text when it exceeds 16,384 characters, 500 `[` characters, 200 separate blocks or 1,000 style ranges. Lists and quotes stop indenting after six levels.
+- Link reference definitions, such as `[docs]: https://example.com`, stay visible as text.
 
 ## Session list
 

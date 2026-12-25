@@ -18,6 +18,8 @@ public class PrivateStateTest extends Instrumentation {
         Bundle result = new Bundle();
         try {
             if (counterfactual != null && !Arrays.asList("chatEmptyUser", "chatEmptyAssistant", "chatUserBody", "chatAssistantBody", "chatUserEnd", "chatAssistantStart", "chatUserReply", "chatUserStatus",
+                    "chatMarkdownBold", "chatMarkdownSpeaker", "chatMarkdownCode", "chatMarkdownCodeWidth", "chatMarkdownTable",
+                    "chatMarkdownPermission", "chatMarkdownDrag", "chatMarkdownLink", "chatMarkdownOpen", "chatMarkdownAdjacent", "chatMarkdownSelect",
                     "subagentInbox", "subagentCollapsed", "subagentExpanded", "subagentTimeline", "subagentNoComposer", "subagentReview", "subagentBack",
                     "subagentDraftSelectable", "subagentParentDraft",
                     "notificationLaunch", "notificationIntent",

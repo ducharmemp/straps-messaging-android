@@ -9,13 +9,23 @@ import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.Layout;
+import android.text.Spanned;
+import android.text.style.StyleSpan;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.TableRow;
 import android.widget.TextView;
 import java.io.File;
 import java.io.InputStream;
@@ -95,6 +105,7 @@ final class ApprovalTest {
             check("notificationIntent", ui(() -> find(root, Button.class, "Approve on relay") != null));
             checkChat(shown);
             checkSubagents(shown);
+            checkMarkdown(shown);
         } finally {
             runner.removeMonitor(browser);
             if (activity != null) {
@@ -238,6 +249,104 @@ final class ApprovalTest {
             return null;
         });
     }
+    private void checkMarkdown(Activity activity) throws Exception {
+        String destination = "https://example.com/build?id=7";
+        String wide = "val wide = \"" + new String(new char[200]).replace('\0', 'x') + "\"";
+        String neighbor = "https://example.com/tests";
+        String links = "build log, tests follow";
+        ChatEntry answer = event("33333333333333333333333333333333", "assistant", "Some **bold** text\n\n```\n" + wide + "\n```\n\n"
+                + "| Name | Count |\n|---|--:|\n| a | 1 |\n\n[build log](" + destination + ")[, tests](" + neighbor + ") follow");
+        JSONObject permission = new JSONObject().put("kind", "permission").put("text", "rm **/__pycache__")
+                .put("request", "dddddddddddddddddddddddddddddddd").put("choices", new org.json.JSONArray().put("Yes"));
+        ChatEntry request = event("44444444444444444444444444444444", "Task", "11111111111111111111111111111111", permission);
+        View screen = ui(() -> {
+            MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
+                    outgoing -> kotlin.Unit.INSTANCE, (pair, mids) -> kotlin.Unit.INSTANCE);
+            view.setLocked(false);
+            activity.setContentView(view.getRoot());
+            view.update(java.util.Arrays.asList(answer, request), java.util.Collections.emptyList(), true);
+            view.openNotification(Conversations.INSTANCE.key(answer));
+            return view.getRoot();
+        });
+        await(screen, "Markdown layout", () -> screen.hasWindowFocus() && find(screen, TextView.class, links) != null
+                && find(screen, TextView.class, links).getHeight() > 0);
+        TextView bold = ui(() -> find(screen, TextView.class, "Some bold text"));
+        Spanned words = (Spanned) bold.getText();
+        StyleSpan[] styles = words.getSpans(0, words.length(), StyleSpan.class);
+        check("chatMarkdownBold", styles.length == 1 && styles[0].getStyle() == Typeface.BOLD
+                && words.getSpanStart(styles[0]) == 5 && words.getSpanEnd(styles[0]) == 9);
+        check("chatMarkdownSpeaker", "Assistant: Some bold text".contentEquals(bold.getContentDescription()));
+        TextView code = ui(() -> find(screen, TextView.class, wide));
+        check("chatMarkdownCode", code != null && code.getTypeface() == Typeface.MONOSPACE && code.isTextSelectable());
+        HorizontalScrollView scroller = (HorizontalScrollView) code.getParent();
+        check("chatMarkdownCodeWidth", ui(() -> scroller.canScrollHorizontally(1)));
+        TextView count = ui(() -> find(screen, TextView.class, "1"));
+        check("chatMarkdownTable", count != null && count.getParent() instanceof TableRow
+                && ((TableRow) count.getParent()).indexOfChild(count) == 1);
+        check("chatMarkdownPermission", ui(() -> find(screen, TextView.class, "rm **/__pycache__") != null));
+        TextView link = ui(() -> find(screen, TextView.class, links));
+        runner.runOnMainSync(() -> link.requestRectangleOnScreen(new android.graphics.Rect(0, 0, link.getWidth(), link.getHeight()), true));
+        runner.waitForIdleSync();
+        opened = null;
+        press(link, links.length() - 2, 2, 0);
+        SystemClock.sleep(1000);
+        check("chatMarkdownDrag", ui(screen::hasWindowFocus));
+        press(link, 2, 2, 0);
+        AccessibilityNodeInfo sheet = window(destination);
+        check("chatMarkdownLink", sheet != null && opened == null);
+        sheet.findAccessibilityNodeInfosByText("Open in browser").get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        await(screen, "link opened", () -> opened != null);
+        check("chatMarkdownOpen", destination.equals(opened.getDataString()));
+        await(screen, "sheet closed", screen::hasWindowFocus);
+        press(link, 9, 9, 0);
+        sheet = window(neighbor);
+        check("chatMarkdownAdjacent", sheet != null);
+        opened = null;
+        sheet.findAccessibilityNodeInfosByText("Open in browser").get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        await(screen, "second sheet closed", () -> opened != null && screen.hasWindowFocus());
+        press(link, 2, 2, ViewConfiguration.getLongPressTimeout() + 300);
+        SystemClock.sleep(1000);
+        check("chatMarkdownSelect", ui(() -> link.hasSelection() && screen.hasWindowFocus()));
+    }
+
+    private AccessibilityNodeInfo window(String text) {
+        long deadline = SystemClock.uptimeMillis() + 10000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            AccessibilityNodeInfo shown = runner.getUiAutomation().getRootInActiveWindow();
+            if (shown != null && !shown.findAccessibilityNodeInfosByText(text).isEmpty()) return shown;
+            SystemClock.sleep(50);
+        }
+        return null;
+    }
+
+    private float[] point(TextView view, int offset) {
+        return ui(() -> {
+            int[] origin = new int[2];
+            view.getLocationOnScreen(origin);
+            Layout layout = view.getLayout();
+            int line = layout.getLineForOffset(offset);
+            return new float[]{origin[0] + view.getTotalPaddingLeft() + layout.getPrimaryHorizontal(offset) + 2,
+                    origin[1] + view.getTotalPaddingTop() + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f};
+        });
+    }
+
+    private void press(TextView view, int from, int to, long hold) {
+        float[] start = point(view, from), end = point(view, to);
+        long down = SystemClock.uptimeMillis();
+        touch(down, MotionEvent.ACTION_DOWN, start);
+        if (from != to) touch(down, MotionEvent.ACTION_MOVE, end);
+        SystemClock.sleep(hold);
+        touch(down, MotionEvent.ACTION_UP, end);
+        runner.waitForIdleSync();
+    }
+
+    private void touch(long down, int action, float[] point) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, point[0], point[1], 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try { assertTrue("Inject touch", runner.getUiAutomation().injectInputEvent(event, true)); }
+        finally { event.recycle(); }
+    }
+
     private static boolean showsReply(View screen, ChatEntry entry) {
         View timeline = screen.findViewWithTag("timeline");
         return timeline != null && timeline.findViewWithTag("reply:" + entry.getMid()) != null;

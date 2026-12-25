@@ -39,6 +39,19 @@ class ConversationsTest {
         checked("groupSavedReply", Conversations.group(listOf(outgoing(6, Message("lost", mid(9)))), emptyList()).values.single().title() == "Saved reply")
     }
 
+    @Test fun markdownRows() {
+        fun rendered(kind: String, extra: String = "") = chunk(1, 1, """{"kind":"$kind","text":"**a**"$extra}""", mid(1), 1).let { row ->
+            Conversations.group(listOf(row), emptyList()).values.single().markdown(row)
+        }
+        val prompt = ""","request":"${mid(9)}","choices":["Yes"]"""
+        val plain = incoming(1, Message("**a**"))
+        val sent = outgoing(2, Message("**a**", mid(1)))
+        val chat = Conversations.group(listOf(plain, sent), emptyList()).values.single()
+        checked("markdownAgentRows", rendered("assistant") && rendered("agent"))
+        checked("markdownLiteralRows", !rendered("user") && !rendered("permission", prompt) && !rendered("question", prompt) &&
+            !rendered("closed", ""","request":"${mid(9)}"""") && !chat.markdown(plain) && !chat.markdown(sent))
+    }
+
     @Test fun compose() {
         val hour = Conversations.HOUR_MS
         val question = incoming(1, Message("question", from = "Research", threadId = thread))
