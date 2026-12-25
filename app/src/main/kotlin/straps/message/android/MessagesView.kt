@@ -2,9 +2,11 @@ package straps.message.android
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.text.Editable
 import android.text.InputType
@@ -42,15 +44,23 @@ internal class MessagesView(
     private var reviewing: Pair<ConversationKey, String>? = null
     private var historySize = 0
     private var roster = emptyList<SessionEntry>()
-    private val paper = Color.parseColor(if (dark) "#101B20" else "#F7F7F2")
-    private val surface = Color.parseColor(if (dark) "#203238" else "#FFFFFF")
-    private val ink = Color.parseColor(if (dark) "#F6FAFA" else "#152B33")
-    private val muted = Color.parseColor(if (dark) "#B5C8CD" else "#51656B")
-    private val accent = Color.parseColor(if (dark) "#74E1D0" else "#00665F")
-    private val teal = Color.rgb(0, 101, 95)
-    private val colors = listOf("#7254AC", "#156A84", "#AA503A", "#386948", "#924975").map { Color.parseColor(it) }
+    private val paper = Color.parseColor(if (dark) "#141426" else "#F4F3FC")
+    private val surface = Color.parseColor(if (dark) "#25253E" else "#FFFFFF")
+    private val ink = Color.parseColor(if (dark) "#F6F4FF" else "#211F3D")
+    private val muted = Color.parseColor(if (dark) "#C2BFD9" else "#585670")
+    private val accent = Color.parseColor(if (dark) "#C4B8FF" else "#5142B6")
+    private val lavender = Color.parseColor(if (dark) "#373259" else "#E8E4FF")
+    private val mint = Color.parseColor(if (dark) "#173F40" else "#D2F7EB")
+    private val indigo = Color.rgb(80, 65, 182)
+    private val colors = listOf("#7051B5", "#156A84", "#A44951", "#126956", "#924975").map { Color.parseColor(it) }
     private fun dp(n: Int) = (n * activity.resources.displayMetrics.density + 0.5f).toInt()
     private fun shape(color: Int, radius: Int = 18) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    private fun pressable(color: Int, radius: Int = 18) = RippleDrawable(
+        ColorStateList.valueOf(Color.argb(54, 156, 145, 255)), shape(color, radius), null)
+    private fun bubbleShape(color: Int, mine: Boolean) = shape(color).apply {
+        val tip = if (mine) 4 else 6
+        cornerRadii = FloatArray(8) { dp(if (it == tip || it == tip + 1) 5 else 20).toFloat() }
+    }
     private fun View.pad(x: Int, y: Int) = setPadding(dp(x), dp(y), dp(x), dp(y))
     private fun weight() = LayoutParams(0, -2, 1f)
     private fun column() = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -58,6 +68,10 @@ internal class MessagesView(
     private fun label(value: String, size: Int = 15, color: Int = ink, bold: Boolean = false) = TextView(activity).apply {
         text = value; textSize = size.toFloat(); setTextColor(color)
         if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private fun critter(face: String, size: Int) = label(face, size, accent, true).apply {
+        gravity = Gravity.CENTER; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        typeface = Typeface.MONOSPACE; pad(4, 8)
     }
     private fun TextView.clip() = apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
     fun machine(value: String) = label(value).apply { pad(12, 16); setTextIsSelectable(true) }
@@ -75,21 +89,24 @@ internal class MessagesView(
     }
     private fun field(prompt: String) = EditText(activity).apply {
         hint = prompt; isSaveEnabled = false; importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        setTextColor(ink); setHintTextColor(muted); textSize = 16f; background = shape(surface, 22); pad(16, 11)
+        setTextColor(ink); setHintTextColor(muted); textSize = 16f; background = shape(surface, 24); pad(16, 11)
+        minimumHeight = dp(48)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
     }
     val root = column().apply { setBackgroundColor(paper); isFocusableInTouchMode = true }
     val settings = column()
     val pairs = column()
-    val status = label("", 13, muted).apply { tag = "status"; pad(4, 2); maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+    val status = label("", 13, muted).apply { tag = "status"; pad(6, 6); maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
     private val header = row()
     private val body = column()
     private val scroll = ScrollView(activity).apply { addView(body); isSaveEnabled = false }
     private var restoreScroll = false
     private val unreadBubbles = mutableMapOf<String, View>()
     private val search = field("Search conversations")
-    private val quote = label("", 13, accent).clip().apply { tag = "quote"; pad(8, 6) }
+    private val quote = label("", 13, accent).clip().apply {
+        tag = "quote"; pad(14, 6); minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; background = pressable(lavender)
+    }
     private val composer = field("Message…").apply {
         tag = "composer"; inputType = inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE; maxLines = 4
     }
@@ -99,7 +116,7 @@ internal class MessagesView(
         if (outgoing != null) submit(outgoing)
         else if (SessionEvents.reserved(composer.text.toString())) status.text = "Reserved message prefix"
         else if (offered != null) status.text = "The session list is more than 2 hours old; refresh before sending"
-    }.apply { background = shape(teal, 24); setTextColor(Color.WHITE) }
+    }.apply { background = pressable(indigo, 24); setTextColor(Color.WHITE); gravity = Gravity.CENTER; pad(0, 0) }
     private val dock = column()
     var locked = true
         set(value) { field = value; composer.isEnabled = !value; send.isEnabled = !value }
@@ -225,7 +242,10 @@ internal class MessagesView(
                 setOnClickListener { if (!locked) switcher() }
             }
             header.addView(title, weight())
-        } else header.addView(label(if (managing) "Machines" else "Messages", 26, ink, true).apply { pad(4, 12) }, weight())
+        } else {
+            header.addView(label(if (managing) "Machines" else "Messages", 25, ink, true).clip().apply { pad(4, 12) }, weight())
+            if (!managing) header.addView(critter("⟦•╹•⟧", 16))
+        }
         if (!managing) {
             if (paired) header.addView(action("↻", "refresh", "Refresh inbox", refresh))
             if (k == null) header.addView(action("⋮", "machines", "Manage machines") { open(null, true) })
@@ -242,7 +262,7 @@ internal class MessagesView(
         val query = search.text.toString().trim()
         for ((k, conversation) in threads) {
             if (conversation.title().contains(query, true) || conversation.label().contains(query, true) ||
-                conversation.rows.any { conversation.display(it).contains(query, true) })
+                conversation.rows.any { conversation.preview(it).contains(query, true) })
                 body.addView(summary(k, conversation))
         }
         if (body.childCount == 0) {
@@ -251,7 +271,12 @@ internal class MessagesView(
                 paired -> "Waiting for messages. Tap refresh to check now."
                 else -> "Pair your editor to start receiving messages."
             }
-            body.addView(label(prompt, 17, muted).apply { pad(16, 40); gravity = Gravity.CENTER })
+            body.addView(critter(when {
+                threads.isNotEmpty() -> "╮⟦•╸•⟧╭"
+                paired -> "⟦-╻-⟧ zz"
+                else -> "⟦^╹^⟧╯"
+            }, 30).apply { setPadding(0, dp(40), 0, 0) })
+            body.addView(label(prompt, 17, muted).apply { pad(16, 16); gravity = Gravity.CENTER })
             if (!paired) body.addView(action("Manage machines", "setup") { open(null, true) })
         }
     }
@@ -260,22 +285,23 @@ internal class MessagesView(
         val preview = when {
             draft.isNotEmpty() -> "Draft: $draft"
             latest == null -> conversation.listing().orEmpty()
-            latest.pending -> "Pending: ${conversation.display(latest)}"
-            latest.outgoing -> "You: ${conversation.display(latest)}"
-            else -> conversation.display(latest)
+            latest.pending -> "Pending · ${conversation.display(latest)}"
+            else -> conversation.preview(latest)
         }
-        tag = "thread:${conversation.incoming()?.mid ?: latest?.mid ?: k.id}"; pad(4, 14)
+        tag = "thread:${conversation.incoming()?.mid ?: latest?.mid ?: k.id}"; pad(12, 14)
+        layoutParams = LayoutParams(-1, -2).apply { topMargin = dp(8) }
+        background = pressable(surface)
         val name = conversation.title()
         val initial = name.substring(0, name.offsetByCodePoints(0, 1)).uppercase()
         addView(label(initial, 18, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER; background = shape(colors[Math.floorMod(k.hashCode(), colors.size)], 24)
+            gravity = Gravity.CENTER; background = shape(colors[Math.floorMod(k.hashCode(), colors.size)], 16)
         }, dp(46), dp(46))
         addView(column().apply {
             pad(12, 0); addView(label(name, 17, ink, true).clip()); addView(label(conversation.subtitle(), 13, accent).clip())
             addView(label(preview.replace('\n', ' '), 15, muted).clip())
         }, weight())
         val unread = conversation.rows.count { it.unread }
-        if (unread > 0) addView(label(unread.toString(), 13, Color.WHITE, true).apply { background = shape(teal); pad(9, 4) })
+        if (unread > 0) addView(label(unread.toString(), 13, ink, true).apply { background = shape(mint); pad(9, 4) })
         setOnClickListener { if (!locked) open(k) }
     }
     private fun showSheet(content: View) {
@@ -307,7 +333,8 @@ internal class MessagesView(
         val content = column().apply {
             pad(16, 16)
             addView(label("${conversation.label()} · ${conversation.title()}", 16, accent, true))
-            addView(label(conversation.display(entry)).apply { setTextIsSelectable(true) })
+            addView(label(requireNotNull(conversation.heading(entry)), 20, ink, true).apply { pad(0, 10) })
+            addView(label(conversation.display(entry), 16).apply { setTextIsSelectable(true) })
         }
         fun answer(index: Int? = null, text: String? = null) {
             if (selected != k || threads[k]?.prompt(entry.mid) != prompt) return
@@ -333,21 +360,45 @@ internal class MessagesView(
         val originals = entries.filterNot { it.outgoing }.associateBy { it.mid }
         for (entry in entries) {
             val out = entry.outgoing
+            val mine = conversation.mine(entry)
+            val kind = conversation.kind(entry)
+            val heading = conversation.heading(entry)
             val bubble = column().apply {
-                background = shape(if (out) teal else surface); pad(15, 10)
+                background = bubbleShape(when {
+                    mine -> indigo
+                    kind == "question" -> mint
+                    kind == "permission" -> lavender
+                    else -> surface
+                }, mine)
+                pad(15, 11)
                 if (out) originals[entry.message.replyTo]?.let {
-                    addView(label("↪ ${conversation.display(it)}", 13, Color.rgb(195, 242, 232)).clip())
+                    addView(label("↪ ${conversation.preview(it)}", 13, Color.rgb(226, 222, 255)).clip())
                 }
-                addView(label(conversation.display(entry), 16, if (out) Color.WHITE else ink).apply { setTextIsSelectable(true) })
+                if (heading != null) {
+                    val icon = when (kind) { "permission" -> "!"; "question" -> "?"; "agent" -> "✦"; else -> "✓" }
+                    addView(label("$icon  $heading", 14, ink, true).apply {
+                        if (kind == "agent") { background = shape(lavender); pad(10, 4) }
+                    }, -2, -2)
+                }
+                val text = conversation.display(entry)
+                if (text.isNotEmpty()) addView(label(text, 16, if (mine) Color.WHITE else ink).apply {
+                    setTextIsSelectable(true); setLineSpacing(0f, 1.08f)
+                    if (heading != null) setPadding(0, dp(5), 0, 0)
+                    if (mine) contentDescription = "You: $text"
+                    else if (kind == "assistant") contentDescription = "Assistant: $text"
+                })
                 if (!out && conversation.prompt(entry.mid) != null) {
                     addView(action("Review and answer", "review:${entry.mid}") { review(k, entry) }.apply {
+                        background = pressable(indigo, 24); setTextColor(Color.WHITE)
                         isEnabled = threads.none { (id, c) -> id.pair == k.pair && c.rows.any { it.pending } }
+                        alpha = if (isEnabled) 1f else 0.55f
+                        layoutParams = LayoutParams(-1, -2).apply { topMargin = dp(10) }
                     })
                 }
             }
             val line = column().apply {
-                gravity = if (out) Gravity.END else Gravity.START
-                setPadding(if (out) dp(42) else 0, dp(8), if (out) 0 else dp(42), 0)
+                gravity = if (mine) Gravity.END else Gravity.START
+                setPaddingRelative(if (mine) dp(38) else 0, dp(8), if (mine) 0 else dp(38), 0)
                 addView(bubble, LayoutParams(-2, -2))
                 if (out) addView(label(if (entry.pending) "Pending" else "Submitted", 12, muted).apply { pad(4, 4) }, -2, -2)
                 else addView(action("Reply", "reply:${entry.mid}") {
@@ -365,7 +416,7 @@ internal class MessagesView(
         offered = conversation.session?.takeIf(::live)
         if (conversation.incoming() != null || offered != null) {
             composer.setText(draft.text); composer.setSelection(draft.text.length); showQuote()
-            dock.addView(quote)
+            dock.addView(quote, LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             dock.addView(row().apply {
                 addView(composer, weight().apply { marginEnd = dp(8) }); addView(send, dp(48), dp(48))
             })
@@ -374,7 +425,7 @@ internal class MessagesView(
     }
     private fun showQuote() {
         quote.visibility = if (target() == null) View.GONE else View.VISIBLE
-        quote.text = "↪ ${target()?.let { threads[selected]?.display(it) }.orEmpty()}"
+        quote.text = "↪ ${target()?.let { threads[selected]?.preview(it) }.orEmpty()}"
         quote.setOnClickListener {
             drafts[selected]?.apply { mid = null; explicit = false }
             showQuote()

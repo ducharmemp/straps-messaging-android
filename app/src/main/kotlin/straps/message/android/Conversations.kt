@@ -13,9 +13,26 @@ internal data class Conversation(
 ) {
     fun prompt(mid: String) = events[mid]?.takeIf { it.kind in setOf("permission", "question") && it.request != null && it.request !in dismissed }
     fun display(row: ChatEntry): String {
-        if (!row.outgoing) return events[row.mid]?.let { "${it.kind}: ${it.text}" } ?: row.message.text
+        if (!row.outgoing) {
+            val event = events[row.mid] ?: return row.message.text
+            return if (event.text.isBlank() && event.kind in setOf("user", "assistant")) "Empty message" else event.text
+        }
         if (row.message.version != 4 || !row.message.text.startsWith(SessionEvents.ANSWER)) return row.message.text
         return SessionEvents.answerLabel(row.message.text, events.values.firstOrNull { it.request == row.message.replyTo && it.kind != "closed" })
+    }
+    fun kind(row: ChatEntry) = if (row.outgoing) null else events[row.mid]?.kind
+    fun mine(row: ChatEntry) = row.outgoing || kind(row) == "user"
+    fun heading(row: ChatEntry) = when (kind(row)) {
+        "agent" -> "Agent"
+        "permission" -> "Permission request"
+        "question" -> "Question"
+        "closed" -> "Request closed"
+        else -> null
+    }
+    fun preview(row: ChatEntry): String {
+        val text = display(row)
+        val title = if (mine(row)) "You" else heading(row) ?: return text
+        return if (text.isBlank()) title else "$title · $text"
     }
     fun incoming() = rows.lastOrNull { !it.outgoing }
     fun title() = session?.title ?: incoming()?.let { it.message.from ?: "Untitled task" }

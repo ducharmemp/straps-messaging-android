@@ -7,9 +7,11 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
 import java.io.InputStream;
@@ -20,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.function.Supplier;
 import org.json.JSONObject;
+import straps.message.ChatEntry;
 import straps.message.EndpointClient;
 import straps.message.EndpointStore;
 import static junit.framework.Assert.*;
@@ -77,6 +80,7 @@ final class ApprovalTest {
             check("approvalLink", link.equals(opened.getDataString()));
             check("approvalClipboard", check.equals(ui(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString())));
             check("approvalStatus", ui(() -> find(root, TextView.class, "Check value copied. Paste it on the relay approval page.") != null));
+            checkChat(shown);
         } finally {
             runner.removeMonitor(browser);
             if (activity != null) {
@@ -95,6 +99,44 @@ final class ApprovalTest {
         }
     }
 
+    private static ChatEntry event(String mid, String kind, String text) throws Exception {
+        JSONObject data = new JSONObject().put("kind", kind).put("text", text);
+        JSONObject part = new JSONObject().put("id", mid).put("part", 1).put("total", 1).put("data", data.toString());
+        straps.message.Message message = new straps.message.Message("STRAPS/1 " + part, null, "Task", "11111111111111111111111111111111");
+        return new ChatEntry("22222222222222222222222222222222", "Editor", mid, message, false, false, false);
+    }
+
+    private void checkChat(Activity activity) throws Exception {
+        ChatEntry user = event("33333333333333333333333333333333", "user", "Run the tests");
+        ChatEntry assistant = event("44444444444444444444444444444444", "assistant", "Tests passed");
+        ChatEntry emptyUser = event("55555555555555555555555555555555", "user", "");
+        ChatEntry emptyAssistant = event("66666666666666666666666666666666", "assistant", "");
+        ui(() -> {
+            MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
+                    outgoing -> kotlin.Unit.INSTANCE, (pair, mids) -> kotlin.Unit.INSTANCE);
+            view.setLocked(false);
+            view.update(java.util.Arrays.asList(emptyUser, emptyAssistant, user, assistant), java.util.Collections.emptyList(), true);
+            View screen = view.getRoot();
+            screen.findViewWithTag("thread:" + assistant.getMid()).performClick();
+            View timeline = screen.findViewWithTag("timeline");
+            View emptyUserLine = (View) timeline.findViewWithTag("reply:" + emptyUser.getMid()).getParent();
+            View emptyAssistantLine = (View) timeline.findViewWithTag("reply:" + emptyAssistant.getMid()).getParent();
+            check("chatEmptyUser", find(emptyUserLine, TextView.class, "Empty message") != null);
+            check("chatEmptyAssistant", find(emptyAssistantLine, TextView.class, "Empty message") != null);
+            TextView question = find(timeline, TextView.class, "Run the tests");
+            TextView answer = find(timeline, TextView.class, "Tests passed");
+            check("chatUserBody", question != null);
+            check("chatAssistantBody", answer != null);
+            LinearLayout userLine = (LinearLayout) question.getParent().getParent();
+            LinearLayout assistantLine = (LinearLayout) answer.getParent().getParent();
+            check("chatUserEnd", (userLine.getGravity() & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK) == Gravity.END);
+            check("chatAssistantStart", (assistantLine.getGravity() & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK) == Gravity.START);
+            Button reply = find(userLine, Button.class, "Reply");
+            check("chatUserReply", reply != null && reply.isEnabled() && ("reply:" + user.getMid()).equals(reply.getTag()));
+            check("chatUserStatus", find(userLine, TextView.class, "Pending") == null && find(userLine, TextView.class, "Submitted") == null);
+            return null;
+        });
+    }
     private void check(String name, boolean condition) {
         if (name.equals(invert)) assertFalse(name, condition);
         else assertTrue(name, condition);
