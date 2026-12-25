@@ -3,6 +3,8 @@ package straps.message
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import straps.message.android.Conversations
+import straps.message.android.Families
+import straps.message.android.Subagent
 import straps.message.android.Outgoing
 
 class ConversationsTest {
@@ -48,12 +50,13 @@ class ConversationsTest {
         checked("composeNothing", Conversations.compose(pair, null, null, "hi", now) == null)
     }
 
+    private fun chunk(n: Int, part: Int, data: String, id: String = mid(8), total: Int = 2, threadId: String = thread): ChatEntry {
+        val body = StrictJson.objectNode().put("id", id).put("part", part).put("total", total).put("data", data)
+        return incoming(n, Message("STRAPS/1 " + StrictJson.line(body), from = "Task", threadId = threadId))
+    }
+
     @Test fun sessionEvents() {
         val request = mid(9)
-        fun chunk(n: Int, part: Int, data: String, id: String = mid(8), total: Int = 2, threadId: String = thread): ChatEntry {
-            val body = StrictJson.objectNode().put("id", id).put("part", part).put("total", total).put("data", data)
-            return incoming(n, Message("STRAPS/1 " + StrictJson.line(body), from = "Task", threadId = threadId))
-        }
         val first = chunk(1, 1, """{"kind":"permission","text":"Review 🔎","choices":["Yes","No"],""")
         val second = chunk(2, 2, """"request":"$request"}""").copy(unread = true)
         fun groups(vararg rows: ChatEntry) = Conversations.group(rows.toList(), emptyList())
@@ -90,6 +93,43 @@ class ConversationsTest {
         checked("eventFree", free?.answer(question, value = "A\nB")?.text == """STRAPS-ANSWER/1 {"text":"A\nB"}""")
         checked("eventUnlisted", Conversations.compose(pair, null, entry, "chat", now, true) == Outgoing(pair, entry.mid, thread, "chat"))
         checked("eventReserved", Conversations.compose(pair, null, entry, answer.text, now, true) == null)
+    }
+
+    private fun link(n: Int, child: String, parent: String, status: String = "working") = chunk(n, 1,
+        """{"kind":"subagent","text":"Parent","parent":"$parent","status":"$status"}""", mid(n), 1, child)
+
+    @Test fun subagents() {
+        val root = Conversations.sessionKey(pair, listed)
+        val child = Conversations.sessionKey(pair, thread)
+        val leaf = Conversations.sessionKey(pair, mid(4))
+        val old = link(1, thread, mid(9), "idle")
+        val current = link(2, thread, listed).copy(unread = true)
+        val incomplete = chunk(3, 1, """{"kind":"subagent","text":"New",""", mid(3))
+        val rows = listOf(old, current, old.copy(mid = mid(10)), incomplete, link(4, mid(4), thread, "idle"))
+        val groups = Conversations.group(rows, listOf(session(listed, "Root", 0), session(mid(4), "Leaf", 0)))
+        val middle = groups.getValue(child)
+        checked("subagentReplay", middle.subagent == Subagent(listed, "Parent", "working"))
+        checked("subagentHidden", middle.rows.isEmpty() && middle.events.isEmpty() && middle.sources.isEmpty() && middle.incoming() == null)
+        checked("subagentUnlisted", middle.session == null && middle.title() == "Task" && middle.label() == "A")
+        val family = Families(groups)
+        checked("subagentIntermediate", family.parents == mapOf(child to root, leaf to child) && family.roots() == listOf(root) &&
+            family.descendants(root) == listOf(child, leaf) && family.descendants(child) == listOf(leaf))
+        checked("subagentStatus", family.status(child, now) == "unknown" && family.status(leaf, now) == "idle" &&
+            family.status(leaf, now + Conversations.LIVE_MS) == "unknown")
+        val orphan = Families(Conversations.group(listOf(current), listOf(session(listed, "Other", 0).copy(pair = mid(5)))))
+        checked("subagentOrphan", orphan.parents.isEmpty() && child in orphan.roots())
+        val cycle = Families(Conversations.group(listOf(current, link(5, listed, thread)), emptyList()))
+        checked("subagentCycle", cycle.parents.isEmpty() && cycle.roots().toSet() == setOf(root, child))
+        fun retainsParent(bad: ChatEntry) = Conversations.group(listOf(current, bad), emptyList()).getValue(child).subagent == middle.subagent
+        checked("subagentSelf", retainsParent(link(6, thread, thread, "idle")))
+        fun titlePart(n: Int, data: String) = chunk(n, 1, """{"kind":"subagent","text":"$data","parent":"$listed","status":"idle"}""", mid(n), 1)
+        checked("subagentControl", retainsParent(titlePart(6, "bad\\ntitle")))
+        val start = chunk(6, 1, """{"kind":"subagent","text":"""" + "a".repeat(4096), mid(6))
+        val end = chunk(7, 2, "a".repeat(4097) + """","parent":"$listed","status":"idle"}""", mid(6))
+        checked("subagentOversize", Conversations.group(listOf(current, start, end), emptyList()).getValue(child).subagent == middle.subagent)
+        val extra = chunk(7, 1, """{"kind":"subagent","text":"P","parent":"$listed","status":"idle","free":true}""", mid(7), 1)
+        val invalid = listOf(extra, link(8, thread, "A".repeat(32)), link(9, thread, listed, "busy"), link(10, thread, "a"))
+        checked("subagentMalformed", Conversations.group(invalid, emptyList()).isEmpty())
     }
     @Test fun liveWindow() {
         val hour = Conversations.HOUR_MS

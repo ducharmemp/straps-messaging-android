@@ -94,6 +94,7 @@ final class ApprovalTest {
             await(root, "warm notification", () -> find(root, TextView.class, "Conversation no longer available") != null);
             check("notificationIntent", ui(() -> find(root, Button.class, "Approve on relay") != null));
             checkChat(shown);
+            checkSubagents(shown);
         } finally {
             runner.removeMonitor(browser);
             if (activity != null) {
@@ -137,9 +138,12 @@ final class ApprovalTest {
         }
     }
     private static ChatEntry event(String mid, String kind, String text) throws Exception {
-        JSONObject data = new JSONObject().put("kind", kind).put("text", text);
+        return event(mid, "Task", "11111111111111111111111111111111", new JSONObject().put("kind", kind).put("text", text));
+    }
+
+    private static ChatEntry event(String mid, String title, String thread, JSONObject data) throws Exception {
         JSONObject part = new JSONObject().put("id", mid).put("part", 1).put("total", 1).put("data", data.toString());
-        straps.message.Message message = new straps.message.Message("STRAPS/1 " + part, null, "Task", "11111111111111111111111111111111");
+        straps.message.Message message = new straps.message.Message("STRAPS/1 " + part, null, title, thread);
         return new ChatEntry("22222222222222222222222222222222", "Editor", mid, message, false, false, false);
     }
 
@@ -186,6 +190,54 @@ final class ApprovalTest {
         });
     }
 
+    private void checkSubagents(Activity activity) throws Exception {
+        ChatEntry parent = event("33333333333333333333333333333333", "user", "Run the tests");
+        String thread = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        ChatEntry metadata = event("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Reviewer", thread,
+                new JSONObject().put("kind", "subagent").put("text", "Task").put("parent", parent.getMessage().getThreadId()).put("status", "working"));
+        ChatEntry child = event("cccccccccccccccccccccccccccccccc", "Reviewer", thread,
+                new JSONObject().put("kind", "question").put("text", "Which tests?").put("request", "dddddddddddddddddddddddddddddddd").put("free", true));
+        ui(() -> {
+            MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
+                    outgoing -> kotlin.Unit.INSTANCE, (pair, mids) -> kotlin.Unit.INSTANCE);
+            view.setLocked(false);
+            View screen = view.getRoot();
+            String row = "child:" + Conversations.INSTANCE.key(child).getId();
+            view.update(java.util.Arrays.asList(parent, metadata, child), java.util.Collections.emptyList(), true);
+            View root = screen.findViewWithTag("thread:" + parent.getMid());
+            check("subagentInbox", root != null && screen.findViewWithTag("thread:" + child.getMid()) == null && screen.findViewWithTag(row) == null);
+            root.performClick();
+            View toggle = screen.findViewWithTag("subagents");
+            check("subagentCollapsed", toggle != null && screen.findViewWithTag(row) == null);
+            TextView composer = screen.findViewWithTag("composer");
+            composer.setText("Parent draft");
+            toggle.performClick();
+            View reviewer = screen.findViewWithTag(row);
+            check("subagentExpanded", reviewer != null && showsReply(screen, parent));
+            reviewer.performClick();
+            View timeline = screen.findViewWithTag("timeline");
+            check("subagentTimeline", timeline != null && find(timeline, TextView.class, "Which tests?") != null && !showsReply(screen, parent));
+            check("subagentNoComposer", screen.findViewWithTag("composer") == null);
+            View review = timeline.findViewWithTag("review:" + child.getMid());
+            check("subagentReview", review != null && review.isEnabled() && review.isClickable());
+            view.back();
+            TextView restored = screen.findViewWithTag("composer");
+            check("subagentBack", showsReply(screen, parent) && restored != null && "Parent draft".contentEquals(restored.getText()));
+
+            view.back();
+            view.update(java.util.Arrays.asList(parent, child), java.util.Collections.emptyList(), true);
+            screen.findViewWithTag("thread:" + child.getMid()).performClick();
+            TextView childComposer = screen.findViewWithTag("composer");
+            childComposer.setText("Child draft");
+            view.update(java.util.Arrays.asList(parent, child, metadata), java.util.Collections.emptyList(), true);
+            TextView draft = find(screen.findViewWithTag("timeline"), TextView.class, "Child draft");
+            check("subagentDraftSelectable", draft != null && draft.isTextSelectable() && screen.findViewWithTag("composer") == null);
+            view.back();
+            TextView parentComposer = screen.findViewWithTag("composer");
+            check("subagentParentDraft", showsReply(screen, parent) && parentComposer != null && "Parent draft".contentEquals(parentComposer.getText()));
+            return null;
+        });
+    }
     private static boolean showsReply(View screen, ChatEntry entry) {
         View timeline = screen.findViewWithTag("timeline");
         return timeline != null && timeline.findViewWithTag("reply:" + entry.getMid()) != null;

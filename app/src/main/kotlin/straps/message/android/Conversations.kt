@@ -9,7 +9,8 @@ internal data class ConversationKey(val pair: String, val id: String)
 
 internal data class Conversation(
     val rows: List<ChatEntry>, val session: SessionEntry?, val events: Map<String, SessionEvent> = emptyMap(),
-    val sources: Map<String, Set<String>> = emptyMap(), val dismissed: Set<String> = emptySet()
+    val sources: Map<String, Set<String>> = emptyMap(), val dismissed: Set<String> = emptySet(),
+    val subagent: Subagent? = null, private val metadata: ChatEntry? = null
 ) {
     fun prompt(mid: String) = events[mid]?.takeIf { it.kind in setOf("permission", "question") && it.request != null && it.request !in dismissed }
     fun display(row: ChatEntry): String {
@@ -35,9 +36,47 @@ internal data class Conversation(
         return if (text.isBlank()) title else "$title · $text"
     }
     fun incoming() = rows.lastOrNull { !it.outgoing }
-    fun title() = session?.title ?: incoming()?.let { it.message.from ?: "Untitled task" }
+    fun title() = session?.title ?: (incoming() ?: metadata)?.let { it.message.from ?: "Untitled task" }
         ?: if (rows.any { it.message.threadId != null }) "Unlisted session" else "Saved reply"
-    fun label() = rows.lastOrNull()?.label ?: session?.label.orEmpty()
+    fun label() = rows.lastOrNull()?.label ?: metadata?.label ?: session?.label.orEmpty()
+}
+
+internal class Families(private val threads: Map<ConversationKey, Conversation>) {
+    val parents: Map<ConversationKey, ConversationKey> = buildMap {
+        for ((key, thread) in threads) {
+            val parent = Conversations.sessionKey(key.pair, thread.subagent?.parent ?: continue)
+            if (parent != key && parent in threads) put(key, parent)
+        }
+        val visited = mutableSetOf<ConversationKey>()
+        for (key in threads.keys) {
+            if (key in visited) continue
+            val path = linkedSetOf<ConversationKey>()
+            var current = key
+            while (current !in visited) {
+                if (!path.add(current)) {
+                    path.dropWhile { it != current }.forEach { remove(it) }
+                    break
+                }
+                current = get(current) ?: break
+            }
+            visited.addAll(path)
+        }
+    }
+    private val children = parents.keys.groupBy { parents.getValue(it) }
+
+    fun descendants(key: ConversationKey): List<ConversationKey> = buildList {
+        addAll(children[key].orEmpty())
+        var index = 0
+        while (index < size) addAll(children[get(index++)].orEmpty())
+    }
+
+    fun roots() = threads.keys.filterNot { it in parents }
+
+    fun status(key: ConversationKey, now: Long): String {
+        val thread = threads[key] ?: return "unknown"
+        val session = thread.session ?: return "unknown"
+        return if (Conversations.live(session, now)) thread.subagent?.status ?: "unknown" else "unknown"
+    }
 }
 
 internal object Conversations {
@@ -61,7 +100,7 @@ internal object Conversations {
         }
         val listed = sessions.associateBy { sessionKey(it.pair, it.threadId) }
         return grouped.mapValues { SessionEvents.conversation(it.value.asReversed()).copy(session = listed[it.key]) }
-            .filterValues { it.rows.isNotEmpty() || it.session != null } +
+            .filterValues { it.rows.isNotEmpty() || it.session != null || it.subagent != null } +
             listed.filterKeys { it !in grouped }.mapValues { Conversation(emptyList(), it.value) }
     }
 

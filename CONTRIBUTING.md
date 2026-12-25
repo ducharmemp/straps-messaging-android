@@ -30,6 +30,8 @@ Require `BUILD SUCCESSFUL` and no output from the `cmp` loop. `-Dprotocol.fixtur
 | Conversations | `groupV4ByThread`, `groupReplyByTarget`, `groupZeroRows`, `groupSessionTitle`, `groupUnlisted`, `groupOrder`, `groupSavedReply`, `composeV4`, `composeV4NoQuote`, `composeExpired`, `composeV1`, `composeNothing`, `liveFresh`, `liveOld`, `liveAhead`, `listingText` |
 | Session events | `eventIncomplete`, `eventThread`, `eventPair`, `eventConflict`, `eventText`, `eventUser`, `eventAssistant`, `eventAgent`, `eventLiteral`, `eventDismissed`, `eventUnread`, `eventDecision`, `eventChoiceOnly`, `eventAnswered`, `eventClosed`, `eventFree`, `eventUnlisted`, `eventReserved` |
 | Background refresh | `refreshIncomplete`, `refreshMultipart`, `refreshQuestion`, `refreshClosed`, `refreshAnswered`, `refreshRole`, `refreshAck`, `refreshRedelivery`, `refreshCancel` |
+| Subagents | `subagentReplay`, `subagentHidden`, `subagentUnlisted`, `subagentIntermediate`, `subagentStatus`, `subagentOrphan`, `subagentCycle`, `subagentSelf`, `subagentControl`, `subagentOversize`, `subagentMalformed` |
+| Subagent notifications | `refreshChildMetadata`, `refreshChildQuiet`, `refreshChildPermission`, `refreshChildKeep`, `refreshChildNoRepeat`, `refreshChildClose`, `refreshIntermediate`, `refreshGrandchild` |
 | History | `historyOrder`, `historyRead`, `historyThread`, `historyRemove`, `historyPending`, `historyRetry`, `historyReservation`, `historyMigration`, `historyMissing`, `historyMismatch`, `historyFlag`, `historyLimit`, `historyError`, `historyForeground` |
 
 ## Disposable emulator instrumentation
@@ -44,7 +46,7 @@ adb -s emulator-5554 shell am instrument -w straps.message.android.test/straps.m
 
 Run on API 26, 34 and 35 with a portrait Pixel 4 profile and the default docked QWERTY keyboard. Create the API 26 emulator with `avdmanager create avd -n api26 -k "system-images;android-26;google_apis;x86_64" -d pixel_4` and start it with `emulator -avd api26 -no-window -no-snapshot`. Enable the on-screen keyboard even when a hardware keyboard is connected (`adb -s emulator-5554 shell settings put secure show_ime_with_hard_keyboard 1` before the test; substitute the disposable emulator's serial throughout).
 
-Require `result=private state checks passed`, `pairing=pairing checks passed`, `approval=approval link checks passed`, `chat=chat bubble checks passed`, `refresh=refresh schedule and notification checks passed`, `reply=reply keyboard checks passed` (API 26 reports `reply=skipped: keyboard measurements require API 30+`), and `INSTRUMENTATION_CODE: -1`.
+Require `result=private state checks passed`, `pairing=pairing checks passed`, `approval=approval link checks passed`, `chat=chat bubble checks passed`, `subagents=subagent checks passed`, `refresh=refresh schedule and notification checks passed`, `reply=reply keyboard checks passed` (API 26 reports `reply=skipped: keyboard measurements require API 30+`), and `INSTRUMENTATION_CODE: -1`.
 
 The pairing checks run the BouncyCastle ML-KEM and X25519 known-answer session on the device, open m3 and seal m4 with the device's AES-GCM provider, check both numbers, and decode a QR code rendered to a bitmap through the scanner's decode path in normal and inverted colors and with a row stride wider than the image. The runner skips live camera capture.
 
@@ -60,6 +62,7 @@ Pass `-e counterfactual NAME` before the runner name to invert a named assertion
 | Approval | `approvalSelectable`, `approvalLink`, `approvalClipboard`, `approvalStatus` |
 | Background refresh | `notificationLaunch`, `notificationIntent`, `notificationFresh`, `notificationWarm`, `notificationRemoved`, `refreshScheduled`, `refreshPeriodic`, `refreshPersisted`, `refreshNetwork`, `refreshCancelled` |
 | Chat (all supported versions) | `chatEmptyUser`, `chatEmptyAssistant`, `chatUserBody`, `chatAssistantBody`, `chatUserEnd`, `chatAssistantStart`, `chatUserReply`, `chatUserStatus` |
+| Subagents (all supported versions) | `subagentInbox`, `subagentCollapsed`, `subagentExpanded`, `subagentTimeline`, `subagentNoComposer`, `subagentReview`, `subagentBack`, `subagentDraftSelectable`, `subagentParentDraft` |
 | Conversations (API 30+) | `legacy`, `titles`, `threadRows`, `timeline`, `unseen`, `anchored`, `scrollRestored`, `switchPreview`, `draftIsolation`, `draftRestored` |
 | Replies (API 30+) | `button`, `selection`, `replyIme`, `ime`, `input`, `composer`, `send`, `restored`, `routing`, `sentReset`, `implicitTarget`, `emptyTarget`, `explicitTarget`, `replyText`, `replyVersion` |
 

@@ -69,7 +69,11 @@ A conversation shows `Live` while its session is on a list that is from −24 ho
 
 ## Session prompts
 
-Your messages from the editor and phone appear on the right. Assistant replies appear on the left. An Agent badge marks subagent messages. Only phone submissions show Pending or Submitted. Tap Reply under an editor message to quote it.
+Your messages from the editor and phone appear on the right. Assistant replies appear on the left. Only phone submissions show Pending or Submitted.
+
+**Tap the subagent count in a parent chat to inspect delegated work.** Each row shows the child session title and activity status. Open requests stay in the count after you read them. Tap a child to inspect its messages or answer a request. Back returns to the parent and its draft. Send ordinary messages from the parent chat.
+
+Search includes child messages and lists their parent. A subagent question or permission request can trigger an alert that opens the child chat. Routine child messages count as unread without sending an alert. Until the app receives the relationship from the editor, it treats each session as a separate conversation. If the parent is missing, the child remains accessible from the inbox.
 With session sharing enabled in the editor, conversations include editor messages, agent responses and prompts. The app waits for all parts of a message before showing it. Tap **Review and answer** to read the prompt from the start. Check the machine and session title before choosing an action. **An approval can let the editor run a command or change files on the paired machine.** Tap a numbered choice to submit it. When the prompt accepts text, type in the Answer field and tap Send answer. The app keeps your chat draft separate.
 
 The app removes the controls when it saves your answer or receives a notice that the prompt closed. Submitted means the relay accepted your answer. If someone answered in the editor first, the editor can reject the phone's answer. A shared session uses its thread ID for chat and answers even when the machine omits the session from its list of up to 64 sessions. The app reserves the prefixes `STRAPS/1 ` and `STRAPS-ANSWER/1 ` for session messages and decisions.

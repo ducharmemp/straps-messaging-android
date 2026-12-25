@@ -30,15 +30,15 @@ class InboxRefreshTest {
         open().use { it.addPair("Private label", StrictJson.bytes(pair.json()), null, true) }
     }
 
-    private fun queue(n: Int, text: String) {
+    private fun queue(n: Int, text: String, target: String = thread) {
         val context = Context(pair.pair, pair.receive.route, id(n), "editor-to-app")
-        val envelope = Codec.encode(Codec.key(pair.receive.key), context, Message(text, from = "Private task", threadId = thread))
+        val envelope = Codec.encode(Codec.key(pair.receive.key), context, Message(text, from = "Private task", threadId = target))
         relay.queued.getOrPut(pair.receive.route) { ArrayDeque() }.addLast(id(n) to envelope)
     }
 
-    private fun event(n: Int, data: String, event: Int = n, part: Int = 1, total: Int = 1) {
+    private fun event(n: Int, data: String, event: Int = n, part: Int = 1, total: Int = 1, target: String = thread) {
         val body = StrictJson.objectNode().put("id", id(event)).put("part", part).put("total", total).put("data", data)
-        queue(n, "STRAPS/1 " + StrictJson.line(body))
+        queue(n, "STRAPS/1 " + StrictJson.line(body), target)
     }
 
     @Test fun multipart() {
@@ -71,6 +71,46 @@ class InboxRefreshTest {
         checked("refreshAnswered", alerts == listOf(key to "New message"))
     }
 
+    @Test fun subagentAcrossDrains() {
+        event(1, """{"kind":"subagent","text":"Private parent","parent":"${id(20)}","status":"working"}""")
+        open().use { drain(it) }
+        checked("refreshChildMetadata", alerts.isEmpty())
+        queue(2, "Private progress")
+        event(3, """{"kind":"assistant","text":"Private result"}""")
+        open().use { drain(it) }
+        checked("refreshChildQuiet", alerts.isEmpty())
+        event(4, """{"kind":"permission","text":"Private action","request":"$request","choices":["Allow"]}""")
+        open().use {
+            drain(it)
+            checked("refreshChildPermission", alerts == listOf(key to "Subagent permission request"))
+            checked("refreshChildKeep", InboxRefresh.keepAlert(Conversations.group(it.history(), emptyList()).getValue(key)))
+        }
+        alerts.clear()
+        queue(5, "More progress")
+        open().use { drain(it) }
+        checked("refreshChildNoRepeat", alerts.isEmpty())
+        event(6, """{"kind":"closed","text":"Done","request":"$request"}""")
+        open().use {
+            drain(it)
+            val chat = Conversations.group(it.history(), emptyList()).getValue(key)
+            checked("refreshChildClose", alerts.isEmpty() && chat.rows.any { row -> row.mid == id(5) && row.unread } && !InboxRefresh.keepAlert(chat))
+        }
+    }
+
+    @Test fun grandchildPrompt() {
+        val child = id(20)
+        val grandchild = id(21)
+        event(1, """{"kind":"subagent","text":"Private root","parent":"$thread","status":"working"}""", target = child)
+        event(2, """{"kind":"subagent","text":"Private child","parent":"$child","status":"idle"}""", target = grandchild)
+        event(3, """{"kind":"question","text":"Private question","request":"$request","free":true}""", target = grandchild)
+        open().use {
+            drain(it)
+            val chats = Conversations.group(it.history(), emptyList())
+            val middle = chats.getValue(Conversations.sessionKey(pair.pair, child))
+            checked("refreshIntermediate", middle.rows.isEmpty() && middle.subagent?.parent == thread)
+            checked("refreshGrandchild", alerts == listOf(Conversations.sessionKey(pair.pair, grandchild) to "Subagent question"))
+        }
+    }
     @Test fun rejectEditorBeforeNetwork() {
         val state = StrictJson.parse(store.snapshot!!)
         (state["pairs"][0]["pairing"] as ObjectNode).put("role", "editor")

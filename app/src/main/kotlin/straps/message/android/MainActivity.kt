@@ -66,6 +66,8 @@ class MainActivity : Activity() {
 
         private fun receive(context: Context, active: () -> Boolean) = InboxRefresh.drain(endpoint(context), active) { key, title ->
             if (visible.get() == null) runCatching { InboxAlerts.post(context, key, title) }
+        }.also { results ->
+            if (results.any { it.entry != null || it.error != null }) runCatching { InboxAlerts.clearRead(context, endpoint(context).history()) }
         }
 
         internal fun background(context: Context, active: () -> Boolean, done: () -> Unit) {

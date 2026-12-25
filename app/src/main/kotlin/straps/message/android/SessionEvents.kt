@@ -3,7 +3,12 @@ package straps.message.android
 import straps.message.ChatEntry
 import straps.message.StrictJson
 
-internal data class SessionEvent(val kind: String, val text: String, val request: String?, val choices: List<String>, val free: Boolean) {
+internal sealed interface DecodedEvent
+internal data class Subagent(val parent: String, val title: String, val status: String) : DecodedEvent
+
+internal data class SessionEvent(
+    val kind: String, val text: String, val request: String?, val choices: List<String>, val free: Boolean
+) : DecodedEvent {
     fun answer(entry: ChatEntry, index: Int? = null, value: String? = null): Outgoing? {
         if (request == null || kind !in setOf("permission", "question") || entry.outgoing || entry.message.version != 3) return null
         val body = StrictJson.objectNode()
@@ -31,20 +36,28 @@ internal object SessionEvents {
         return Part(id, StrictJson.long(node, "part", 1L..total).toInt(), total.toInt(), StrictJson.string(node, "data"))
     }
 
-    private fun decode(parts: List<Part>): SessionEvent {
+    private fun decode(parts: List<Part>): DecodedEvent {
         val total = parts.first().total
         val ordered = parts.distinct().sortedBy { it.number }
         require(ordered.size == total && ordered.withIndex().all { (i, part) -> part.number == i + 1 && part.total == total })
         val node = StrictJson.parse(StrictJson.utf8(ordered.joinToString("") { it.data }))
-        StrictJson.fields(node, setOf("kind", "text"), setOf("request", "choices", "free"))
         val kind = StrictJson.string(node, "kind")
+        val text = StrictJson.string(node, "text")
+        if (kind == "subagent") {
+            StrictJson.fields(node, setOf("kind", "text", "parent", "status"))
+            val parent = StrictJson.string(node, "parent")
+            val status = StrictJson.string(node, "status")
+            require(hex.matches(parent) && status in setOf("working", "idle", "unknown"))
+            require(StrictJson.utf8(text).size in 1..8192 && text.none { it.code < 32 || it.code == 127 })
+            return Subagent(parent, text, status)
+        }
+        StrictJson.fields(node, setOf("kind", "text"), setOf("request", "choices", "free"))
         val request = node.get("request")?.let { StrictJson.string(node, "request").also { require(hex.matches(it)) } }
         val choices = node.get("choices")?.let { array ->
             require(array.isArray)
             array.map { require(it.isTextual); it.textValue() }
         }.orEmpty()
         val free = node.get("free")?.let { require(it.isBoolean); it.booleanValue() } ?: false
-        val text = StrictJson.string(node, "text")
         when (kind) {
             "permission", "question" -> require(request != null && text.isNotBlank() && (choices.isNotEmpty() || free))
             "closed" -> require(request != null)
@@ -79,9 +92,19 @@ internal object SessionEvents {
                 fragments.getOrPut(part.id) { mutableListOf() }.add(row to part)
             }
         }
+        var subagent: Subagent? = null
+        var metadata: ChatEntry? = null
         for (group in fragments.values) {
             val event = try { decode(group.map { it.second }) } catch (_: Exception) { continue }
-            val mid = group.first().first.mid
+            val first = group.first().first
+            if (event is Subagent) {
+                if (event.parent == first.message.threadId) continue
+                subagent = event
+                metadata = first
+                continue
+            }
+            val mid = first.mid
+            require(event is SessionEvent)
             events[mid] = event
             hidden.remove(mid)
             sources[mid] = group.map { it.first.mid }.toSet()
@@ -92,6 +115,6 @@ internal object SessionEvents {
             val mids = sources[row.mid]
             if (row.outgoing || mids == null) row else row.copy(unread = mids.any { it in unread })
         }
-        return Conversation(visible, null, events, sources, dismissed)
+        return Conversation(visible, null, events, sources, dismissed, subagent, metadata)
     }
 }

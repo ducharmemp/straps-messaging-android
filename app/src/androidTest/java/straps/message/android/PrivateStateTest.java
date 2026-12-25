@@ -18,6 +18,8 @@ public class PrivateStateTest extends Instrumentation {
         Bundle result = new Bundle();
         try {
             if (counterfactual != null && !Arrays.asList("chatEmptyUser", "chatEmptyAssistant", "chatUserBody", "chatAssistantBody", "chatUserEnd", "chatAssistantStart", "chatUserReply", "chatUserStatus",
+                    "subagentInbox", "subagentCollapsed", "subagentExpanded", "subagentTimeline", "subagentNoComposer", "subagentReview", "subagentBack",
+                    "subagentDraftSelectable", "subagentParentDraft",
                     "notificationLaunch", "notificationIntent",
                     "notificationFresh", "notificationWarm", "notificationRemoved",
                     "refreshScheduled", "refreshPeriodic", "refreshPersisted", "refreshNetwork", "refreshCancelled",
@@ -29,6 +31,8 @@ public class PrivateStateTest extends Instrumentation {
             new PairingTest(counterfactual, result).run();
             if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
             new ApprovalTest(this, counterfactual).run();
+            if (counterfactual != null && counterfactual.startsWith("subagent")) fail("Counterfactual did not fire: " + counterfactual);
+            result.putString("subagents", "subagent checks passed");
             if (counterfactual != null && (counterfactual.startsWith("notification") || counterfactual.startsWith("refresh")))
                 fail("Counterfactual did not fire: " + counterfactual);
             result.putString("refresh", "refresh schedule and notification checks passed");
