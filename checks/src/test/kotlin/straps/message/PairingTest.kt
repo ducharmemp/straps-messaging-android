@@ -685,16 +685,20 @@ class PairingTest {
         val latest = mutableMapOf<String, Pair<String, String>>()
         var latestStatus: Int? = null
         var latestHeaders: Map<String, List<String>>? = null
+        var beforeResponse: (String) -> Unit = {}
         fun connect(url: URL): HttpsURLConnection = object : HttpsURLConnection(url) {
             val body = ByteArrayOutputStream()
             val route = url.path.split('/')[3]
             val slot = url.path.endsWith("/latest")
             override fun getOutputStream() = body
-            override fun getResponseCode(): Int = when {
-                slot -> latestStatus ?: if (latest[route] == null) 204 else 200
-                requestMethod == "POST" -> { posted[route] = body.toString("US-ASCII"); 201 }
-                requestMethod == "GET" -> if (queued[route].isNullOrEmpty()) 204 else 200
-                else -> { queued[route]?.removeFirstOrNull(); 204 }
+            override fun getResponseCode(): Int {
+                beforeResponse(requestMethod)
+                return when {
+                    slot -> latestStatus ?: if (latest[route] == null) 204 else 200
+                    requestMethod == "POST" -> { posted[route] = body.toString("US-ASCII"); 201 }
+                    requestMethod == "GET" -> if (queued[route].isNullOrEmpty()) 204 else 200
+                    else -> { queued[route]?.removeFirstOrNull(); 204 }
+                }
             }
             private fun head() = if (slot) latest[route] else queued[route]?.firstOrNull()
             override fun getHeaderFields() = latestHeaders?.takeIf { slot } ?: head()?.let { (mid, _) ->

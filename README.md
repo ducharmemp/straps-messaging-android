@@ -2,7 +2,7 @@
 
 straps-messaging-android is the Android app for [straps-messaging](https://github.com/ducharmemp/straps-messaging); the phone shows it as Straps Messages. It shows messages from Straps agents, sends your replies, and pairs with up to 16 machines. [Straps](https://github.com/ducharmemp/straps) runs a coding agent inside Neovim; with straps-messaging, the agent can send you updates and ask you questions while you are away from the editor.
 
-The app checks for messages while the Messages screen or a conversation is open. It has no background service or notification permission. The phone does not alert you to new messages when the app is closed. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page in the browser. It encrypts its saved state with a key held in the Android keystore (AndroidKeyStore). It makes no paid API calls.
+The app checks for messages in the background once you confirm a machine. Open **⋮ → Machines** to change refresh settings and enable notifications. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page in the browser. It encrypts the endpoint snapshot with a key held in the Android keystore (AndroidKeyStore). It makes no paid API calls.
 
 ## Requirements
 
@@ -37,13 +37,21 @@ After import the app takes these steps:
 
 The pairing dialogs are modal, and each dialog shown before the pair is confirmed has a cancel button. While a session runs, **Refresh inbox**, **Retry saved submission**, **Send message** and **Remove** report "Finish or cancel the pairing first". The buttons report the same message after **Cancel pairing**, until the current relay request finishes.
 
-The pair list shows only confirmed pairs. Each pair's header (label, origin, pair ID and, for a pair added by code, the check value) is selectable text. Each pair added by code has an **Approve on relay** button that copies the check value and opens the approval page, and every pair has a **Remove** button. A refresh that gets `401` reports "Not approved on relay yet" for that pair.
+The pair list shows only confirmed pairs. Each pair's header (label, origin, pair ID and, for a pair added by code, the check value) is selectable text. Each pair added by code has an **Approve on relay** button that copies the check value and opens the approval page, and every pair has a **Remove** button. A foreground refresh that gets `401` reports "Not approved on relay yet" for that pair.
 
 Removing a machine deletes its history, its session list and any pending message from the phone. Its routes stay registered on the relay, which has no command to remove a route.
 
 ## Messages
 
-The app checks each confirmed machine for up to 20 messages per refresh. It starts a check every five seconds while idle on the Messages screen or in a conversation. Tap `↻` (Refresh inbox) to check sooner. An empty queue or a relay error ends the message check for that machine. The app checks whether it remains in the foreground before each receive and each session list read. If the status reads "Refresh again to check for more messages", wait for the next check or tap `↻` again. Tap the status line to read the full report.
+The app checks each confirmed machine for up to 20 messages per refresh. It starts a check every five seconds while idle on the Messages screen or in a conversation. Tap `↻` (Refresh inbox) to check sooner. An empty queue or a relay error ends the message check for that machine. If the status reads "Refresh again to check for more messages", wait for the next check or tap `↻` again. Tap the status line to read the full report.
+
+### Background refresh
+
+Open the ⋮ menu on the Messages screen. **Tap Enable notifications to receive alerts on Android 13 and later.** Grant permission when Android asks. Send a test message from a confirmed machine with the app in the background. Tap the alert to open the conversation. Alerts omit message contents and stay off the lock screen. Without notification permission, refresh still saves messages. If Android stops the app between saving and posting an alert, check the inbox for unread messages.
+
+- Periodic refresh requests a check every 15 minutes when the phone has a network connection. Android can delay the check. Tap Turn off periodic refresh to opt out.
+- Tap Start live refresh to check again five seconds after each background check finishes. Tap Stop on the service notification or Stop live refresh in Machines to end the session. Live refresh uses more battery and data. Android 15 limits background data sync time. Start another session from Machines after a timeout.
+- To stop all background checks, turn off periodic refresh and stop live refresh. A request in progress can finish.
 
 The Messages screen lists conversations by most recent activity, then listed sessions that hold no messages. The app shows each conversation's Straps session title as its task name. Search by task name, machine label or message text. Tap a row to open the conversation. The count shows unread messages. The app marks incoming rows read as they come into view. Rows outside the visible area stay unread until you scroll to them.
 
@@ -57,7 +65,7 @@ The app groups v3 messages, and the v4 messages you send to a session, into conv
 
 A machine can publish a list of its live Straps sessions to its relay (the Neovim extension runs the helper's `sync` command when its `inbound_sessions` option is on; straps-suite turns it on). Each refresh reads every confirmed machine's list after it checks that machine's messages. The app keeps the list with the newest editor timestamp and ignores one that is not newer, unless the kept list's timestamp is more than 2 hours ahead of the phone's clock. Each listed session appears as a conversation, even before it sends a message, and a listed session's title replaces the title from its messages. When a session leaves the list, its conversation keeps its messages; a conversation with no messages disappears, with its draft. A conversation that holds only your session messages and no listed session is titled `Unlisted session`.
 
-A conversation shows `Live` while its session is on a list that is from −24 hours to under 2 hours old by the phone's clock. Otherwise it shows how old the list is, or that the list's clock is ahead of the phone's. A refresh that cannot read a list reports `LABEL session list: REASON` and keeps the list it has. A relay older than the session list feature answers `404` or `405`; the app then keeps the list it has, if any, and reports no error.
+A conversation shows `Live` while its session is on a list that is from −24 hours to under 2 hours old by the phone's clock. Otherwise it shows how old the list is, or that the list's clock is ahead of the phone's. A foreground refresh that cannot read a list reports `LABEL session list: REASON` and keeps the list it has. A relay older than the session list feature answers `404` or `405`; the app then keeps the list it has, if any, and reports no error.
 
 ## Session prompts
 
@@ -81,7 +89,7 @@ Update the app before the helper and the Neovim extension. The procedure and its
 
 ## Private state
 
-The app encrypts its saved state with an AndroidKeyStore AES-256-GCM key. Backup and device transfer exclude application state. The window and the pairing dialogs block screenshots and recent-task previews. The app does not save the reply composer or the typed pairing code in Activity instance state. A pairing session and a pending file preview remain in process memory across Activity recreation; process death ends them, and the next start removes any unconfirmed pair.
+The app encrypts the endpoint snapshot with an AndroidKeyStore AES-256-GCM key. The app stores the periodic refresh setting and whether it requested notification permission in separate Android preferences. Backup and device transfer exclude application state. The window and the pairing dialogs block screenshots and recent-task previews. The app does not save the reply composer or the typed pairing code in Activity instance state. A pairing session and a pending file preview remain in process memory across Activity recreation; process death ends them, and the next start removes any unconfirmed pair.
 
 Clearing app data deletes every pair. Pair each machine again; do not reimport an old pairing after state loss. The relay keeps the old routes and their send and receive credentials, and has no command to remove a route or revoke its credentials. For a route in the relay's static JSON config, the relay operator can replace the credentials by restarting the relay with new token digests ([Configure and run without the NixOS module](https://github.com/ducharmemp/straps-messaging/blob/main/relay/README.md#configure-and-run-without-the-nixos-module)).
 

@@ -18,6 +18,9 @@ public class PrivateStateTest extends Instrumentation {
         Bundle result = new Bundle();
         try {
             if (counterfactual != null && !Arrays.asList("chatEmptyUser", "chatEmptyAssistant", "chatUserBody", "chatAssistantBody", "chatUserEnd", "chatAssistantStart", "chatUserReply", "chatUserStatus",
+                    "notificationLaunch", "notificationIntent",
+                    "notificationFresh", "notificationWarm", "notificationRemoved",
+                    "refreshScheduled", "refreshPeriodic", "refreshPersisted", "refreshNetwork", "refreshCancelled",
                     "sentReset", "implicitTarget", "emptyTarget", "explicitTarget", "switchPreview", "replyIme", "anchored", "scrollRestored", "unseen", "threadRows", "timeline", "draftIsolation", "draftRestored", "replyText", "selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
                 throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
@@ -26,6 +29,9 @@ public class PrivateStateTest extends Instrumentation {
             new PairingTest(counterfactual, result).run();
             if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
             new ApprovalTest(this, counterfactual).run();
+            if (counterfactual != null && (counterfactual.startsWith("notification") || counterfactual.startsWith("refresh")))
+                fail("Counterfactual did not fire: " + counterfactual);
+            result.putString("refresh", "refresh schedule and notification checks passed");
             result.putString("approval", "approval link checks passed");
             if (counterfactual != null && counterfactual.startsWith("approval")) fail("Counterfactual did not fire: " + counterfactual);
             result.putString("chat", "chat bubble checks passed");

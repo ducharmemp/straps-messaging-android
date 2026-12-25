@@ -2,8 +2,12 @@ package straps.message.android;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -46,6 +50,7 @@ final class ApprovalTest {
         String routes = expected.getString("routes_json"), check = expected.getString("check");
         File target = new File(runner.getTargetContext().getNoBackupFilesDir(), "endpoint.bin");
         assertFalse("Run only on a fresh disposable emulator", target.exists());
+        checkSchedule(runner.getTargetContext());
         Instrumentation.ActivityMonitor browser = new Instrumentation.ActivityMonitor() {
             @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
                 if (!Intent.ACTION_VIEW.equals(intent.getAction())) return null;
@@ -65,10 +70,14 @@ final class ApprovalTest {
             seed.close();
             ClipboardManager clipboard = ui(() -> runner.getTargetContext().getSystemService(ClipboardManager.class));
             runner.runOnMainSync(() -> clipboard.setPrimaryClip(ClipData.newPlainText("before", "before")));
-            activity = runner.startActivitySync(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            ConversationKey removed = new ConversationKey("removed", "agent:missing");
+            Intent launch = InboxAlerts.INSTANCE.launch(runner.getTargetContext(), removed);
+            activity = runner.startActivitySync(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             Activity shown = activity;
             View root = ui(() -> shown.getWindow().getDecorView());
             await(root, "machines", () -> root.hasWindowFocus() && root.findViewWithTag("machines") != null && root.findViewWithTag("machines").isEnabled());
+            await(root, "cold notification", () -> find(root, TextView.class, "Conversation no longer available") != null);
+            check("notificationLaunch", removed.equals(InboxAlerts.INSTANCE.target(shown.getIntent())));
             runner.runOnMainSync(() -> root.findViewWithTag("machines").performClick());
             await(root, "seeded pair", () -> find(root, Button.class, "Approve on relay") != null && root.hasWindowFocus());
             TextView header = ui(() -> header(root, "Check value: " + check));
@@ -80,6 +89,10 @@ final class ApprovalTest {
             check("approvalLink", link.equals(opened.getDataString()));
             check("approvalClipboard", check.equals(ui(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString())));
             check("approvalStatus", ui(() -> find(root, TextView.class, "Check value copied. Paste it on the relay approval page.") != null));
+            Intent tap = InboxAlerts.INSTANCE.launch(shown, removed);
+            runner.runOnMainSync(() -> runner.callActivityOnNewIntent(shown, tap));
+            await(root, "warm notification", () -> find(root, TextView.class, "Conversation no longer available") != null);
+            check("notificationIntent", ui(() -> find(root, Button.class, "Approve on relay") != null));
             checkChat(shown);
         } finally {
             runner.removeMonitor(browser);
@@ -90,6 +103,7 @@ final class ApprovalTest {
                 while (!ui(finished::isDestroyed) && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50);
                 assertTrue("Activity destroyed before state cleanup", ui(finished::isDestroyed));
             }
+            RefreshSchedule.INSTANCE.set(runner.getTargetContext(), false);
             Field client = MainActivity.class.getDeclaredField("client");
             client.setAccessible(true);
             EndpointClient loaded = (EndpointClient) client.get(null);
@@ -99,6 +113,29 @@ final class ApprovalTest {
         }
     }
 
+    private static JobInfo refreshJob(JobScheduler jobs, ComponentName service) {
+        for (JobInfo job : jobs.getAllPendingJobs()) if (service.equals(job.getService())) return job;
+        return null;
+    }
+
+    private void checkSchedule(Context context) {
+        JobScheduler jobs = context.getSystemService(JobScheduler.class);
+        ComponentName service = new ComponentName(context, PeriodicRefresh.class);
+        JobInfo original = refreshJob(jobs, service);
+        try {
+            if (original != null) jobs.cancel(original.getId());
+            boolean scheduled = RefreshSchedule.INSTANCE.set(context, true);
+            JobInfo job = refreshJob(jobs, service);
+            check("refreshScheduled", scheduled && job != null);
+            check("refreshPeriodic", job.isPeriodic() && job.getIntervalMillis() == 15 * 60_000L);
+            check("refreshPersisted", job.isPersisted());
+            check("refreshNetwork", job.getNetworkType() == JobInfo.NETWORK_TYPE_ANY);
+            check("refreshCancelled", RefreshSchedule.INSTANCE.set(context, false) && refreshJob(jobs, service) == null);
+        } finally {
+            for (JobInfo job : jobs.getAllPendingJobs()) if (service.equals(job.getService())) jobs.cancel(job.getId());
+            if (original != null) assertEquals(JobScheduler.RESULT_SUCCESS, jobs.schedule(original));
+        }
+    }
     private static ChatEntry event(String mid, String kind, String text) throws Exception {
         JSONObject data = new JSONObject().put("kind", kind).put("text", text);
         JSONObject part = new JSONObject().put("id", mid).put("part", 1).put("total", 1).put("data", data.toString());
@@ -111,12 +148,23 @@ final class ApprovalTest {
         ChatEntry assistant = event("44444444444444444444444444444444", "assistant", "Tests passed");
         ChatEntry emptyUser = event("55555555555555555555555555555555", "user", "");
         ChatEntry emptyAssistant = event("66666666666666666666666666666666", "assistant", "");
+        ChatEntry other = new ChatEntry("77777777777777777777777777777777", "Laptop", "88888888888888888888888888888888",
+                assistant.getMessage(), false, false, false);
         ui(() -> {
             MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
                     outgoing -> kotlin.Unit.INSTANCE, (pair, mids) -> kotlin.Unit.INSTANCE);
             view.setLocked(false);
-            view.update(java.util.Arrays.asList(emptyUser, emptyAssistant, user, assistant), java.util.Collections.emptyList(), true);
             View screen = view.getRoot();
+            ConversationKey key = Conversations.INSTANCE.key(user);
+            view.update(java.util.Arrays.asList(user, other), java.util.Collections.emptyList(), true);
+            check("notificationFresh", view.openNotification(key) && showsReply(screen, user));
+            view.back();
+            screen.findViewWithTag("machines").performClick();
+            view.update(java.util.Arrays.asList(user, other, assistant), java.util.Collections.emptyList(), true);
+            check("notificationWarm", view.getSettings().getParent() != null && view.openNotification(key) && showsReply(screen, assistant));
+            view.update(java.util.Collections.singletonList(other), java.util.Collections.emptyList(), true);
+            check("notificationRemoved", !view.openNotification(key) && screen.findViewWithTag("thread:" + other.getMid()) != null);
+            view.update(java.util.Arrays.asList(emptyUser, emptyAssistant, user, assistant), java.util.Collections.emptyList(), true);
             screen.findViewWithTag("thread:" + assistant.getMid()).performClick();
             View timeline = screen.findViewWithTag("timeline");
             View emptyUserLine = (View) timeline.findViewWithTag("reply:" + emptyUser.getMid()).getParent();
@@ -136,6 +184,11 @@ final class ApprovalTest {
             check("chatUserStatus", find(userLine, TextView.class, "Pending") == null && find(userLine, TextView.class, "Submitted") == null);
             return null;
         });
+    }
+
+    private static boolean showsReply(View screen, ChatEntry entry) {
+        View timeline = screen.findViewWithTag("timeline");
+        return timeline != null && timeline.findViewWithTag("reply:" + entry.getMid()) != null;
     }
     private void check(String name, boolean condition) {
         if (name.equals(invert)) assertFalse(name, condition);

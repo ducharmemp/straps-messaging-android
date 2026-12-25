@@ -188,6 +188,11 @@ internal class MessagesView(
         if (selected == k) { composer.setText(""); scroll.scrollTo(0, body.height) }
     }
     fun canPoll() = paired && !managing
+    fun openNotification(key: ConversationKey): Boolean {
+        if (locked || key !in threads) return false
+        open(key)
+        return true
+    }
     fun refresh(history: List<ChatEntry>, sessions: List<SessionEntry>) {
         if (historySize != history.size || roster != sessions) update(history, sessions, paired)
     }

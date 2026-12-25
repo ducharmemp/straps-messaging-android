@@ -3,6 +3,10 @@ package straps.message.android
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -47,6 +51,40 @@ class MainActivity : Activity() {
         @Volatile private var session: PairingSession? = null
         @Volatile private var sessionState: SessionState? = null
         @Volatile private var visible = java.lang.ref.WeakReference<MainActivity>(null)
+
+        private fun endpoint(context: Context): EndpointClient {
+            client?.let { return it }
+            val storage = WrappedState(context.applicationContext)
+            return EndpointClient(object : EndpointStore {
+                override fun load(): ByteArray? = storage.load()
+                override fun save(state: ByteArray) = storage.save(state)
+            }).also { endpoint ->
+                require(endpoint.pairs().all { it.pairing.role == "app" })
+                client = endpoint
+            }
+        }
+
+        private fun receive(context: Context, active: () -> Boolean) = InboxRefresh.drain(endpoint(context), active) { key, title ->
+            if (visible.get() == null) runCatching { InboxAlerts.post(context, key, title) }
+        }
+
+        internal fun background(context: Context, active: () -> Boolean, done: () -> Unit) {
+            val app = context.applicationContext
+            fun eligible(): Boolean {
+                val state = sessionState
+                return active() && !restartRequired && visible.get() == null &&
+                    (session == null || state is SessionState.Failed || state is SessionState.Paired)
+            }
+            worker.execute {
+                try {
+                    if (eligible()) receive(app, ::eligible)
+                } catch (_: Exception) {
+                    if (client != null && runCatching { client!!.pairs() }.isFailure) restartRequired = true
+                } finally {
+                    Handler(Looper.getMainLooper()).post { done() }
+                }
+            }
+        }
     }
     private lateinit var status: TextView
     private lateinit var inbox: LinearLayout
@@ -54,6 +92,12 @@ class MainActivity : Activity() {
     private lateinit var importButton: Button
     private lateinit var pairButton: Button
     private val controls = mutableListOf<Button>()
+    private lateinit var periodic: Button
+    private lateinit var live: Button
+    private lateinit var alerts: Button
+    private val preferences by lazy { getSharedPreferences("refresh", MODE_PRIVATE) }
+    private var knownPairs = emptyList<PairEntry>()
+    private var target: ConversationKey? = null
     private var busy = true
     private var ready = false
     @Volatile private var foreground = false
@@ -98,27 +142,59 @@ class MainActivity : Activity() {
                 type = "*/*"
             }, IMPORT)
         }
+        periodic = button(layout, "Periodic refresh") {
+            val enable = !preferences.getBoolean("periodic", true)
+            if (RefreshSchedule.set(this, enable)) preferences.edit().putBoolean("periodic", enable).apply()
+            else status.text = "Android could not change the refresh schedule"
+            refreshLabels()
+        }
+        live = button(layout, "Start live refresh") {
+            val service = Intent(this, LiveRefresh::class.java)
+            if (LiveRefresh.running) stopService(service)
+            else try { startForegroundService(service) } catch (_: RuntimeException) { status.text = "Android could not start live refresh" }
+        }
+        alerts = button(layout, "Enable notifications") {
+            if (Build.VERSION.SDK_INT >= 33 && !InboxAlerts.allowed(this) && !preferences.getBoolean("asked", false)) {
+                preferences.edit().putBoolean("asked", true).apply()
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3)
+            } else startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+        }
+        target = if (savedInstanceState == null) InboxAlerts.target(intent) else savedInstanceState.getStringArray("pendingConversation")?.let {
+            ConversationKey(it[0], it[1])
+        }
         layout.addView(inbox)
         setContentView(messages.root)
         controls.forEach { it.isEnabled = false }
         worker.execute {
             try {
-                if (client == null) {
-                    val storage = WrappedState(applicationContext)
-                    client = EndpointClient(object : EndpointStore {
-                        override fun load(): ByteArray? = storage.load()
-                        override fun save(state: ByteArray) = storage.save(state)
-                    })
-                }
+                endpoint(applicationContext)
                 update("Ready")
             } catch (failure: Exception) { update("State unavailable; no network enabled (${failure.javaClass.simpleName})") }
         }
     }
 
+    private fun refreshLabels() {
+        periodic.text = if (preferences.getBoolean("periodic", true)) "Turn off periodic refresh" else "Turn on periodic refresh"
+        live.text = if (LiveRefresh.running) "Stop live refresh" else "Start live refresh"
+        alerts.text = if (InboxAlerts.allowed(this)) "Notification settings" else "Enable notifications"
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        target?.let { state.putStringArray("pendingConversation", arrayOf(it.pair, it.id)) }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        target = InboxAlerts.target(intent)
+        if (target != null && ready) reloadHistory()
+    }
     override fun onStart() {
         super.onStart()
         foreground = true
         visible = java.lang.ref.WeakReference(this)
+        LiveRefresh.onChange = ::refreshLabels
+        if (ready) reloadHistory()
         consumeImport()
         consumeCode()
         renderSession()
@@ -126,13 +202,17 @@ class MainActivity : Activity() {
     }
     override fun onResume() {
         super.onResume()
+        refreshLabels()
         if (restartRequired) showRestartRequired()
     }
     override fun onStop() {
         status.removeCallbacks(poll)
         messages.stop()
         foreground = false
-        if (visible.get() === this) visible = java.lang.ref.WeakReference(null)
+        if (visible.get() === this) {
+            visible = java.lang.ref.WeakReference(null)
+            LiveRefresh.onChange = null
+        }
         confirmation?.dismiss()
         confirmation = null
         sessionDialog?.dismiss()
@@ -147,7 +227,10 @@ class MainActivity : Activity() {
 
     private fun readMessages(pair: String, mids: Set<String>) {
         worker.execute {
-            try { client!!.markRead(pair, mids) }
+            try {
+                client!!.markRead(pair, mids)
+                runCatching { InboxAlerts.clearRead(applicationContext, client!!.history()) }
+            }
             catch (_: Exception) { restartRequired = true; runOnUiThread { if (!isDestroyed) showRestartRequired() } }
         }
     }
@@ -183,7 +266,7 @@ class MainActivity : Activity() {
     }
 
     private fun receiveAll(): String {
-        val results = client!!.drain(20) { foreground && !restartRequired && !isDestroyed }
+        val results = receive(applicationContext) { foreground && !restartRequired && !isDestroyed }
         fun reason(error: Exception) = (error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" } ?: error.javaClass.simpleName
         val failures = results.filter { it.error != null }.map { "${it.label}: ${reason(it.error!!)}" }
         val labels = client!!.pairs().associate { it.pairing.pair to it.label }
@@ -225,7 +308,17 @@ class MainActivity : Activity() {
 
     private fun refresh() = runOnUiThread { if (!busy) { val text = status.text.toString(); worker.execute { update(text) } } }
 
-    private fun update(message: String, automatic: Boolean = false) {
+    private fun reloadHistory() {
+        worker.execute { update("", historyOnly = true) }
+    }
+
+    private fun openTarget() {
+        if (!foreground || !ready || session != null || busy) return
+        target?.let { if (!messages.openNotification(it)) status.text = "Conversation no longer available" }
+        target = null
+    }
+
+    private fun update(message: String, automatic: Boolean = false, historyOnly: Boolean = false) {
         val endpoint = client
         val snapshot: Triple<List<PairEntry>, List<ChatEntry>, List<SessionEntry>>? = if (restartRequired || endpoint == null) null else try {
             val pairs = endpoint.pairs()
@@ -241,6 +334,13 @@ class MainActivity : Activity() {
                 showRestartRequired()
                 return@runOnUiThread
             }
+            if (historyOnly) {
+                if (!busy && foreground && snapshot != null) {
+                    messages.update(snapshot.second, snapshot.third, snapshot.first.any { it.confirmed })
+                    openTarget()
+                }
+                return@runOnUiThread
+            }
             if (automatic) {
                 if (!busy && session == null && messages.canPoll() && snapshot != null) {
                     messages.refresh(snapshot.second, snapshot.third)
@@ -253,6 +353,11 @@ class MainActivity : Activity() {
             if (session == null) status.text = message
             val pairs = snapshot?.first.orEmpty()
             val confirmed = pairs.any { it.confirmed }
+            knownPairs = pairs
+            if (ready) {
+                if (!RefreshSchedule.set(this, confirmed && preferences.getBoolean("periodic", true))) status.text = "Android could not schedule refresh"
+                if (!confirmed && LiveRefresh.running) stopService(Intent(this, LiveRefresh::class.java))
+            }
             controls.forEach { it.isEnabled = ready && confirmed }
             importButton.isEnabled = ready && pairs.size < straps.message.Labels.MAX_PAIRS
             pairButton.isEnabled = ready && session == null && pairs.size < straps.message.Labels.MAX_PAIRS
@@ -262,6 +367,7 @@ class MainActivity : Activity() {
             pairs.filter { it.confirmed }.forEach { pair -> pairHeader(pair) }
             messages.locked = !ready
             messages.update(snapshot?.second.orEmpty(), snapshot?.third.orEmpty(), confirmed)
+            openTarget()
         }
     }
 
@@ -285,7 +391,11 @@ class MainActivity : Activity() {
                     .setOnCancelListener { confirmation = null }
                     .setPositiveButton("Remove") { _, _ ->
                         confirmation = null
-                        perform { client!!.removePair(pair.pairing.pair); "Pair removed" }
+                        perform {
+                            client!!.removePair(pair.pairing.pair)
+                            runCatching { InboxAlerts.clearRead(applicationContext, client!!.history()) }
+                            "Pair removed"
+                        }
                     }.create())
             }
         })
@@ -320,7 +430,7 @@ class MainActivity : Activity() {
     }
 
     private fun typeCode() {
-        val known = runCatching { client?.pairs() }.getOrNull().orEmpty().map { it.pairing.origin }.distinct()
+        val known = knownPairs.map { it.pairing.origin }.distinct()
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 0, 24, 0) }
         val origin = EditText(this).apply {
             hint = "https://relay.example"
@@ -370,6 +480,9 @@ class MainActivity : Activity() {
         val exchange = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val created = PairingSession(endpoint, HttpSlots(origin), origin, code, AppSecrets(exchange)) { state ->
             sessionState = state
+            if (state is SessionState.Paired) runOnUiThread {
+                if (preferences.getBoolean("periodic", true)) RefreshSchedule.set(applicationContext, true)
+            }
             visible.get()?.let { activity -> activity.runOnUiThread { activity.renderSession() } }
         }
         session = created
