@@ -136,3 +136,7 @@ Verify that `app/build/outputs/apk/debug/app-debug.apk` exists. No release signi
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the source checks that need no SDK license and for the emulator instrumentation tests.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
