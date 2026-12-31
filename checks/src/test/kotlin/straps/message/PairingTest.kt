@@ -22,8 +22,9 @@ class PairingTest {
     private fun checked(name: String, condition: Boolean) = assertTrue(name, if (System.getProperty("counterfactual") == name) !condition else condition)
 
     class MemoryStore(var snapshot: ByteArray? = null, var failSaves: Boolean = false) : EndpointStore {
+        var saves = 0
         override fun load() = snapshot
-        override fun save(state: ByteArray) { if (failSaves) throw IOException("test save failure"); snapshot = state }
+        override fun save(state: ByteArray) { if (failSaves) throw IOException("test save failure"); snapshot = state; saves++ }
     }
 
     sealed class Fault {
@@ -94,7 +95,7 @@ class PairingTest {
     private fun run(relay: Relay, number: String = want("asas"), store: MemoryStore = MemoryStore(), timing: Timing = fast, accept: Boolean = true,
                     taps: Int = 1, typeDelayMillis: Long = 0, onState: (PairingSession, SessionState) -> Unit = { _, _ -> },
                     prepare: (EndpointClient) -> Unit = {}): Run {
-        val client = EndpointClient(store)
+        val client = EndpointClient(store, MemoryRecords())
         prepare(client)
         val states = mutableListOf<SessionState>()
         lateinit var session: PairingSession
@@ -110,10 +111,10 @@ class PairingTest {
         val result = session.run()
         val live = runCatching { client.pairs() }.getOrDefault(emptyList())
         client.close()
-        return Run(result, states.toList(), store, EndpointClient(store).also { it.close() }, live)
+        return Run(result, states.toList(), store, EndpointClient(store, MemoryRecords()).also { it.close() }, live)
     }
 
-    private fun reopen(store: MemoryStore): List<PairEntry> = EndpointClient(store).use { it.pairs() }
+    private fun reopen(store: MemoryStore): List<PairEntry> = EndpointClient(store, MemoryRecords()).use { it.pairs() }
 
     @Test fun pairingKnownAnswer() {
         val derived = PairingProtocol.derive(secret, origin)
@@ -273,6 +274,25 @@ class PairingTest {
         val run = run(relay(), prepare = { it.addPair("Other", inputs["app"].toString().toByteArray(), null, true) })
         checked("pairingCollisionAdvice", run.states.none { it is SessionState.Confirm } &&
             (run.result as? SessionState.Failed)?.message?.let { it.contains("(pair collides with an existing pair)") && it.contains("The machine sent an unusable pairing") } == true)
+    }
+
+    @Test fun pairingRemovedRefusedBeforeConfirm() {
+        val run = run(relay(), prepare = {
+            it.addPair("Other", inputs["app"].toString().toByteArray(), null, true)
+            it.removePair(inputs["app"]["pair"].textValue())
+        })
+        checked("pairingRemovedRefused", run.states.none { it is SessionState.Confirm } && (run.result as? SessionState.Failed)?.message ==
+            "This phone cannot save the pairing (this pair was removed from this phone; pair again from the machine). Run straps-message-client pair on the machine again and use the new code.")
+    }
+
+    @Test fun pairingConfirmedStartsPolling() {
+        lateinit var poller: straps.message.android.Poller
+        val seen = mutableListOf<Set<String>>()
+        val run = run(relay(), prepare = { client ->
+            poller = straps.message.android.Poller({ runCatching { client.pairs().filter { it.confirmed }.map { it.pairing.pair }.toSet() }.getOrDefault(emptySet()) }, { false }, { false }, { _, _ -> }, idle = 10)
+        }, onState = { _, state -> poller.confirmed(state); seen.add(poller.polling()) })
+        poller.sync()
+        checked("pollerConfirmedPair", run.result is SessionState.Paired && seen.last() == setOf(inputs["app"]["pair"].textValue()) && seen.dropLast(1).all { it.isEmpty() } && seen.size > 1)
     }
 
     @Test fun pairingFullPhoneRefusedBeforeConfirm() {
@@ -511,7 +531,7 @@ class PairingTest {
 
     @Test fun pairingCancelDuringNetworkFailures() {
         val store = MemoryStore()
-        val client = EndpointClient(store)
+        val client = EndpointClient(store, MemoryRecords())
         var calls = 0
         val failing = object : SlotTransport {
             override fun put(slot: String, index: Int, body: ByteArray): SlotReply = error("unused")
@@ -566,13 +586,13 @@ class PairingTest {
         val base = pairing(3)
         val reused = Pairing("app", base.origin, base.pair, Credentials(base.send.route, base.send.token, base.send.token), base.receive)
         val store = MemoryStore()
-        val refused = EndpointClient(store).use { client -> runCatching { client.addPair("Reuse", bytes(reused), null, true) }.isFailure }
+        val refused = EndpointClient(store, MemoryRecords()).use { client -> runCatching { client.addPair("Reuse", bytes(reused), null, true) }.isFailure }
         checked("multiInternalReuseRefused", refused && reopen(store).isEmpty())
     }
 
     @Test fun multiRefusesSpacedLabel() {
         val store = MemoryStore()
-        val refused = EndpointClient(store).use { client ->
+        val refused = EndpointClient(store, MemoryRecords()).use { client ->
             listOf("Desktop ", " Desktop", "Desk  top", "Desktop\ufe0f", "Desk\u3164top").all { label ->
                 runCatching { client.addPair(label, bytes(pairing(1)), null, true) }.exceptionOrNull().let { it is PairRefusal && it.reason == PairRefusal.Reason.INVALID }
             }
@@ -582,18 +602,18 @@ class PairingTest {
 
     @Test fun multiRejectsInvalidSavedState() {
         val store = MemoryStore()
-        EndpointClient(store).use { client ->
+        EndpointClient(store, MemoryRecords()).use { client ->
             client.addPair("Laptop", bytes(pairing(1)), routes(pairing(1)), true)
             client.addPair("Desktop", bytes(pairing(2)), null, true)
         }
         val good = String(store.snapshot!!, Charsets.UTF_8)
-        fun loads(text: String) = runCatching { EndpointClient(MemoryStore(text.toByteArray(Charsets.UTF_8))).use { it.pairs() } }.isSuccess
+        fun loads(text: String) = runCatching { EndpointClient(MemoryStore(text.toByteArray(Charsets.UTF_8)), MemoryRecords()).use { it.pairs() } }.isSuccess
         checked("multiSavedLoads", loads(good))
         checked("multiSavedDuplicateLabel", !loads(good.replace("\"Desktop\"", "\"Laptop\"")))
         checked("multiSavedNormalizedLabelLoads", loads(good.replace("\"Desktop\"", "\"LAPTOP\"")))
         checked("multiSavedSpacedLabelLoads", loads(good.replace("\"Desktop\"", "\"Desktop \"")))
         checked("multiSavedInvisibleLabelLoads", loads(good.replace("\"Desktop\"", "\"Desktop\ufe0f\"")))
-        checked("multiSavedVersion", !loads(good.replaceFirst("\"v\":2", "\"v\":3")))
+        checked("multiSavedVersion", !loads(good.replaceFirst("\"v\":3", "\"v\":4")))
         checked("multiSavedRoutes", !loads(good.replace(routes(pairing(1)), "[{\"a\":1},{\"b\":2}]")))
         checked("multiSavedDuplicatePair", !loads(good.replace(pairing(2).pair, pairing(1).pair)))
         val parsed = StrictJson.parse(store.snapshot!!)
@@ -607,7 +627,7 @@ class PairingTest {
 
     @Test fun multiPairBookkeeping() {
         val store = MemoryStore()
-        EndpointClient(store).use { client ->
+        EndpointClient(store, MemoryRecords()).use { client ->
             client.addPair("Laptop", bytes(pairing(1)), null, true)
             checked("multiDuplicateLabel", runCatching { client.addPair("ｌａｐｔｏｐ", bytes(pairing(2)), null, true) }.isFailure)
             checked("multiDuplicatePair", runCatching { client.addPair("Other", bytes(pairing(1)), null, true) }.isFailure)
@@ -626,11 +646,37 @@ class PairingTest {
             checked("multiImportLabel", client.importLabel() == "Imported")
             checked("multiInvalidRoutes", runCatching { client.addPair("Bad routes", bytes(pairing(32)), "[{\"a\":1},{\"b\":2}]", false) }.isFailure)
             client.addPair("Unconfirmed", bytes(pairing(31)), routes(pairing(31)), false)
-            checked("multiUnconfirmedNoSend", runCatching { client.send(pairing(31).pair, Message("x")) }.exceptionOrNull()?.message == "pair not confirmed" &&
+            checked("multiUnconfirmedNoSend", runCatching { client.send(pairing(31).pair, "note.reply", null, reply("x", "a".repeat(32))) }.exceptionOrNull()?.message == "pair not confirmed" &&
                 client.pairs().single { it.label == "Unconfirmed" }.let { StrictJson.parse(store.snapshot!!).let { saved -> (saved["pairs"] as ArrayNode).single { e -> e["label"].textValue() == "Unconfirmed" }.let { e -> e["reserved"].longValue() == 0L && !e.has("pending") } } })
         }
         val reloaded = reopen(store)
         checked("multiUnconfirmedDropped", reloaded.size == 15 && reloaded.none { it.label == "Unconfirmed" })
+    }
+
+    @Test fun multiRemovedPair() {
+        val store = MemoryStore()
+        val first = pairing(1); val second = pairing(2)
+        EndpointClient(store, MemoryRecords()).use { client ->
+            client.addPair(client.importLabel(), bytes(first), null, true)
+            client.removePair(first.pair)
+            val refusal = runCatching { client.addPair(client.importLabel(), bytes(first), null, true) }.exceptionOrNull() as? PairRefusal
+            checked("multiRemovedRefused", refusal?.reason == PairRefusal.Reason.REMOVED && refusal.message == "this pair was removed from this phone; pair again from the machine" &&
+                client.pairs().isEmpty())
+            checked("multiRemovedCheck", (runCatching { client.checkPair("Laptop", first) }.exceptionOrNull() as? PairRefusal)?.reason == PairRefusal.Reason.REMOVED)
+            client.addPair("Unconfirmed", bytes(second), routes(second), false)
+            client.removePair(second.pair)
+            checked("multiRemovedUnconfirmed", runCatching { client.addPair("Confirmed later", bytes(second), routes(second), true) }.isSuccess)
+        }
+        val saved = StrictJson.parse(store.snapshot!!)
+        checked("multiRemovedSaved", saved["removed"].map { it.textValue() } == listOf(first.pair) && saved["pairs"].single()["reserved"].longValue() == 0L)
+        checked("multiRemovedReloaded", EndpointClient(store, MemoryRecords()).use { client ->
+            (runCatching { client.addPair("Laptop", bytes(first), null, true) }.exceptionOrNull() as? PairRefusal)?.reason == PairRefusal.Reason.REMOVED && client.pairs().size == 1
+        })
+        fun loads(removed: String) = runCatching {
+            EndpointClient(MemoryStore(StrictJson.bytes(saved.deepCopy().also { it.set<ObjectNode>("removed", StrictJson.array(removed)) })), MemoryRecords()).use { it.pairs() }
+        }.isSuccess
+        checked("multiSavedRemoved", loads("[]") && loads("[\"${first.pair}\",\"${pairing(3).pair}\"]") && !loads("[\"${second.pair}\"]") && !loads("[\"${first.pair}\",\"${first.pair}\"]") &&
+            !loads("[\"x\"]") && !loads("[1]") && runCatching { EndpointClient(MemoryStore(StrictJson.bytes(saved.deepCopy().put("removed", "x"))), MemoryRecords()).use { it.pairs() } }.isFailure)
     }
 
     @Test fun multiLoadsVersionOneWithSharedTokenAndKey() {
@@ -638,76 +684,129 @@ class PairingTest {
         val shared = Pairing("app", base.origin, base.pair, Credentials(base.send.route, base.send.token, base.send.token), base.receive)
         val v1 = StrictJson.objectNode().put("v", 1).put("reserved", 0)
         v1.set<ObjectNode>("pairing", shared.json()); v1.putArray("inbox")
-        checked("multiLegacySharedLoads", runCatching { EndpointClient(MemoryStore(StrictJson.bytes(v1))).use { it.pairs().size } }.getOrNull() == 1)
+        checked("multiLegacySharedLoads", runCatching { EndpointClient(MemoryStore(StrictJson.bytes(v1)), MemoryRecords()).use { it.pairs().size } }.getOrNull() == 1)
     }
+
+    private fun note(id: String, text: String) = Sealer.record("note", id, null, 1_800_000_000_000, StrictJson.objectNode().put("text", text))
+    private fun reply(text: String, id: String): ObjectNode = StrictJson.objectNode().put("text", text).put("reply", id)
 
     @Test fun multiReceiveSkipsUnconfirmed() {
         val p = pairing(1)
         val mailboxes = Mailboxes()
-        val mid = "a".repeat(32)
-        mailboxes.queued[p.receive.route] = ArrayDeque(listOf(mid to Codec.encode(Codec.key(p.receive.key), Context(p.pair, p.receive.route, mid, "editor-to-app"), Message("early"))))
-        EndpointClient(MemoryStore(), mailboxes::connect).use { client ->
+        mailboxes.queue(p, 1, note("a".repeat(32), "early"))
+        EndpointClient(MemoryStore(), MemoryRecords(), mailboxes::connect).use { client ->
             client.addPair("Pending", bytes(p), routes(p), false)
-            val results = client.receive()
-            checked("multiReceiveSkipsUnconfirmed", results.isEmpty() && client.inbox().isEmpty() && mailboxes.queued[p.receive.route]?.size == 1)
+            val refused = runCatching { client.poll(p.pair, null) }.exceptionOrNull()
+            checked("multiReceiveSkipsUnconfirmed", refused?.message == "pair not confirmed" && client.history().records.isEmpty() && mailboxes.queued[p.receive.route]?.size == 1 &&
+                mailboxes.requests.isEmpty())
         }
     }
 
     @Test fun multiMigratesVersionOne() {
         val pair = pairing(1)
-        val mid = "9".repeat(32)
-        val envelope = Codec.encode(Codec.key(pair.send.key), Context(pair.pair, pair.send.route, mid, "app-to-editor"), Message("queued"))
-        val received = Mailboxes().also { m ->
-            m.queued[pair.receive.route] = ArrayDeque(listOf("8".repeat(32) to Codec.encode(Codec.key(pair.receive.key), Context(pair.pair, pair.receive.route, "8".repeat(32), "editor-to-app"), Message("kept"))))
-        }
-        val inboxStore = MemoryStore()
-        EndpointClient(inboxStore, received::connect).use { it.addPair("Editor", bytes(pair), null, true); it.receive() }
-        val inbox = (StrictJson.parse(inboxStore.snapshot!!)["pairs"] as ArrayNode)[0]["inbox"] as ArrayNode
         val v1 = StrictJson.objectNode().put("v", 1).put("reserved", 7)
-        v1.set<ObjectNode>("pairing", pair.json()); v1.set<ArrayNode>("inbox", inbox)
-        v1.set<ObjectNode>("pending", StrictJson.objectNode().put("mid", mid).put("envelope", envelope))
+        v1.set<ObjectNode>("pairing", pair.json())
+        v1.putArray("inbox").addObject().put("mid", "8".repeat(32)).putObject("message").put("text", "kept")
+        v1.set<ObjectNode>("pending", StrictJson.objectNode().put("mid", "9".repeat(32)).put("envelope", "version 1 envelope"))
         val store = MemoryStore(StrictJson.bytes(v1))
-        EndpointClient(store).use { client ->
+        EndpointClient(store, MemoryRecords()).use { client ->
             checked("multiMigratedLabel", client.pairs().single().let { it.label == "Editor" && it.confirmed && it.routes == null })
+            checked("multiMigratedNoHistory", client.history().records.isEmpty() && client.pending(pair.pair) == null)
             client.addPair("Second", bytes(pairing(2)), null, true)
         }
         val saved = StrictJson.parse(store.snapshot!!)
         val first = (saved["pairs"] as ArrayNode)[0] as ObjectNode
-        checked("multiMigratedVersion", saved["v"].intValue() == 2)
-        checked("multiMigratedInbox", (first["inbox"] as ArrayNode).size() == 1 && first["inbox"][0]["mid"].textValue() == "8".repeat(32) &&
-            first["inbox"][0]["message"]["text"].textValue() == "kept")
-        checked("multiMigratedPending", first["reserved"].longValue() == 7L && first["pending"]["mid"].textValue() == mid && first["pending"]["envelope"].textValue() == envelope)
+        checked("multiMigratedVersion", saved["v"].intValue() == 3)
+        checked("multiMigratedMembers", first.fieldNames().asSequence().toSet() == setOf("label", "confirmed", "pairing", "routes", "reserved"))
+        checked("multiMigratedReserved", first["reserved"].longValue() == 7L)
     }
 
     inner class Mailboxes {
+        inner class Stored(val mid: String, val envelope: String, var age: Long)
         val queued = mutableMapOf<String, ArrayDeque<Pair<String, String>>>()
         val posted = mutableMapOf<String, String>()
-        val latest = mutableMapOf<String, Pair<String, String>>()
-        var latestStatus: Int? = null
-        var latestHeaders: Map<String, List<String>>? = null
+        val slots = mutableMapOf<String, MutableMap<Int, Stored>>()
+        val requests: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        val readTimeouts: MutableList<Int> = java.util.Collections.synchronizedList(mutableListOf())
+        var slotStatus: Int? = null
+        var readStatus: Int? = null
+        var slotHeaders: Map<String, List<String>>? = null
+        var listing: String? = null
+        var batchBody: ByteArray? = null
         var beforeResponse: (String) -> Unit = {}
+
+        fun ack(mid: String) = mid.reversed()
+
+        fun queue(pair: Pairing, seq: Long, vararg records: ObjectNode, mid: String = "%032x".format(seq), sentAt: Long = 1_800_000_000_000) =
+            queueChunk(pair, Chunk(seq, sentAt, "%032x".format(seq + 4096), 1, 1, records.joinToString(",", "[", "]") { StrictJson.line(it) }), mid)
+
+        fun queueChunk(pair: Pairing, chunk: Chunk, mid: String = "%032x".format(chunk.seq)) = queueEnvelope(pair, mid,
+            Codec.encodeChunk(Codec.key(pair.receive.key), Context(pair.pair, pair.receive.route, mid, "editor-to-app"), chunk))
+
+        fun queueEnvelope(pair: Pairing, mid: String, envelope: String) { queued.getOrPut(pair.receive.route) { ArrayDeque() }.addLast(mid to envelope) }
+
+        fun section(pair: Pairing, n: Int, name: String, sentAt: Long, body: ObjectNode, mid: String = "%032x".format(sentAt % 1_000_000 + 65536 * (n + 1)), age: Long = 0) {
+            val context = Context(pair.pair, pair.receive.route, mid, "editor-to-app")
+            slots.getOrPut(pair.receive.route) { sortedMapOf() }[n] = Stored(mid, Sealer.section(Codec.key(pair.receive.key), context, Section(name, sentAt, body)), age)
+        }
+
+        private fun frames(route: String, max: Int): ByteArray {
+            val output = ByteArrayOutputStream()
+            for ((mid, envelope) in queued[route].orEmpty().take(max)) {
+                val bytes = envelope.toByteArray(Charsets.ISO_8859_1)
+                output.write((mid + ack(mid)).toByteArray(Charsets.US_ASCII))
+                output.write(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+                output.write(bytes)
+            }
+            return output.toByteArray()
+        }
+
         fun connect(url: URL): HttpsURLConnection = object : HttpsURLConnection(url) {
-            val body = ByteArrayOutputStream()
-            val route = url.path.split('/')[3]
-            val slot = url.path.endsWith("/latest")
-            override fun getOutputStream() = body
+            val sent = ByteArrayOutputStream()
+            val parts = url.path.split('/')
+            val route = parts[3]
+            val slot = parts.getOrNull(4) == "slots"
+            var reply = ByteArray(0)
+            var headers = emptyMap<String, List<String>>()
+            fun binary(mid: String?) = listOfNotNull(mid?.let { "message-id" to listOf(it) }, "content-type" to listOf("application/octet-stream")).toMap()
+            override fun getOutputStream() = sent
             override fun getResponseCode(): Int {
-                beforeResponse(requestMethod)
+                val line = "$requestMethod ${url.path.substringAfter(route)}${url.query?.let { "?$it" }.orEmpty()}".trim()
+                requests.add(line)
+                readTimeouts.add(readTimeout)
+                beforeResponse(line)
+                val max = url.query?.split('&')?.firstOrNull { it.startsWith("max=") }?.substringAfter('=')?.toInt()
                 return when {
-                    slot -> latestStatus ?: if (latest[route] == null) 204 else 200
-                    requestMethod == "POST" -> { posted[route] = body.toString("US-ASCII"); 201 }
-                    requestMethod == "GET" -> if (queued[route].isNullOrEmpty()) 204 else 200
-                    else -> { queued[route]?.removeFirstOrNull(); 204 }
+                    slot && slotStatus != null -> slotStatus!!
+                    slot && parts.size > 5 && readStatus != null -> readStatus!!
+                    slot && parts.size == 5 -> {
+                        reply = (listing ?: slots[route].orEmpty().entries.joinToString(",", "{\"slots\":[", "]}") { (n, stored) ->
+                            "{\"n\":$n,\"id\":\"${stored.mid}\",\"age\":${stored.age}}"
+                        }).toByteArray()
+                        headers = mapOf("content-type" to listOf("application/json"))
+                        200
+                    }
+                    slot -> slots[route]?.get(parts[5].toInt())?.let { stored ->
+                        reply = stored.envelope.toByteArray(Charsets.ISO_8859_1)
+                        headers = slotHeaders ?: binary(stored.mid)
+                        200
+                    } ?: 204
+                    requestMethod == "POST" -> { posted[route] = sent.toString("US-ASCII"); 201 }
+                    requestMethod == "GET" -> {
+                        reply = batchBody ?: frames(route, checkNotNull(max))
+                        headers = binary(null)
+                        if (reply.isEmpty()) 204 else 200
+                    }
+                    else -> {
+                        val queue = queued[route] ?: ArrayDeque()
+                        val index = queue.indexOfFirst { ack(it.first) == getRequestProperty("Ack-Token") }
+                        repeat(index + 1) { queue.removeFirst() }
+                        if (index < 0) 404 else 204
+                    }
                 }
             }
-            private fun head() = if (slot) latest[route] else queued[route]?.firstOrNull()
-            override fun getHeaderFields() = latestHeaders?.takeIf { slot } ?: head()?.let { (mid, _) ->
-                mapOf("message-id" to listOf(mid), "ack-token" to listOf("7".repeat(32)), "content-type" to listOf("application/octet-stream"))
-            } ?: emptyMap()
-            override fun getInputStream(): java.io.InputStream {
-                if (slot && latestStatus != null) throw java.io.FileNotFoundException(url.toString())
-                return (if (requestMethod == "GET") head()?.second ?: "" else "").byteInputStream()
-            }
+            override fun getHeaderFields() = headers
+            override fun getInputStream(): java.io.InputStream = reply.inputStream()
             override fun connect() = Unit
             override fun disconnect() = Unit
             override fun usingProxy() = false
@@ -720,15 +819,15 @@ class PairingTest {
     @Test fun multiSendAndReceive() {
         val a = pairing(1); val b = pairing(2)
         val mailboxes = Mailboxes()
-        fun incoming(p: Pairing, mid: String, text: String) = mid to Codec.encode(Codec.key(p.receive.key), Context(p.pair, p.receive.route, mid, "editor-to-app"), Message(text))
-        mailboxes.queued[a.receive.route] = ArrayDeque(listOf(incoming(a, "a".repeat(32), "for laptop")))
-        mailboxes.queued[b.receive.route] = ArrayDeque(listOf(incoming(b, "b".repeat(32), "for desktop")))
-        EndpointClient(MemoryStore(), mailboxes::connect).use { client ->
+        mailboxes.queue(a, 1, note("a".repeat(32), "for laptop"))
+        mailboxes.queue(b, 1, note("b".repeat(32), "for desktop"))
+        EndpointClient(MemoryStore(), MemoryRecords(), mailboxes::connect).use { client ->
             client.addPair("Laptop", bytes(a), null, true)
             client.addPair("Desktop", bytes(b), null, true)
-            val results = client.receive()
-            checked("multiReceiveBoth", results.all { it.error == null } && client.inbox().map { it.label to it.message.text }.toSet() == setOf("Laptop" to "for laptop", "Desktop" to "for desktop"))
-            client.send(b.pair, Message("reply", "b".repeat(32)))
+            val turns = listOf(a, b).map { client.poll(it.pair, null) }
+            checked("multiReceiveBoth", turns.all { it.error == null } &&
+                client.history().records.map { it.label to it.body["text"].textValue() }.toSet() == setOf("Laptop" to "for laptop", "Desktop" to "for desktop"))
+            client.send(b.pair, "note.reply", null, reply("reply", "b".repeat(32)))
             val sent = mailboxes.posted[b.send.route]
             checked("multiSendRoute", sent != null && mailboxes.posted[a.send.route] == null)
         }
@@ -737,13 +836,15 @@ class PairingTest {
     @Test fun multiReceiveIsolatesFailures() {
         val a = pairing(1); val b = pairing(2)
         val mailboxes = Mailboxes()
-        mailboxes.queued[a.receive.route] = ArrayDeque(listOf("a".repeat(32) to "not-an-envelope"))
-        mailboxes.queued[b.receive.route] = ArrayDeque(listOf("b".repeat(32) to Codec.encode(Codec.key(b.receive.key), Context(b.pair, b.receive.route, "b".repeat(32), "editor-to-app"), Message("ok"))))
-        EndpointClient(MemoryStore(), mailboxes::connect).use { client ->
+        mailboxes.queueEnvelope(a, "a".repeat(32), "not-an-envelope")
+        mailboxes.queue(b, 1, note("b".repeat(32), "ok"))
+        EndpointClient(MemoryStore(), MemoryRecords(), mailboxes::connect).use { client ->
             client.addPair("Laptop", bytes(a), null, true)
             client.addPair("Desktop", bytes(b), null, true)
-            val results = client.receive().associateBy { it.label }
-            checked("multiIsolatedFailure", results["Laptop"]?.error is InvalidHeadException && results["Desktop"]?.entry?.message?.text == "ok")
+            val laptop = client.poll(a.pair, null)
+            val desktop = client.poll(b.pair, null)
+            checked("multiIsolatedFailure", laptop.dropped == 1 && laptop.fresh.isEmpty() && mailboxes.queued.getValue(a.receive.route).isEmpty() &&
+                desktop.fresh == setOf("b".repeat(32)) && client.history().records.single().label == "Desktop")
         }
     }
 

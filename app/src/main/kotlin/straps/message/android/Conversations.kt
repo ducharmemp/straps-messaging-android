@@ -1,27 +1,58 @@
 package straps.message.android
 
+import com.fasterxml.jackson.databind.node.ObjectNode
 import straps.message.ChatEntry
-import straps.message.SessionEntry
+import straps.message.EndpointClient
+import straps.message.History
+import straps.message.Prompts
+import straps.message.Records
+import straps.message.StrictJson
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-internal data class Outgoing(val pair: String, val replyTo: String?, val threadId: String?, val text: String)
+internal data class Outgoing(
+    val pair: String, val type: String, val thread: String?, val text: String? = null, val reply: String? = null, val request: String? = null,
+    val index: Int? = null
+) {
+    fun body(): ObjectNode = StrictJson.objectNode().also { node ->
+        request?.let { node.put("request", it) }
+        index?.let { node.put("index", it) }
+        text?.let { node.put("text", it) }
+        reply?.let { node.put("reply", it) }
+    }
+}
 
 internal data class ConversationKey(val pair: String, val id: String)
 
+internal fun ChatEntry.text(): String = body.path("text").asText("")
+internal fun ChatEntry.request(): String? = body.path("request").textValue()
+internal fun ChatEntry.choices(): List<String> = body.path("choices").map { it.asText() }
+internal fun ChatEntry.free(): Boolean = body.path("free").booleanValue()
+
 internal data class Conversation(
-    val rows: List<ChatEntry>, val session: SessionEntry?, val events: Map<String, SessionEvent> = emptyMap(),
-    val sources: Map<String, Set<String>> = emptyMap(), val dismissed: Set<String> = emptySet(),
-    val subagent: Subagent? = null, private val metadata: ChatEntry? = null
+    val rows: List<ChatEntry>, val label: String, val name: String? = null, val parent: String? = null, val state: String? = null,
+    val waiting: Boolean = false, val composer: Boolean = false, private val asked: List<ChatEntry> = emptyList(), val machineAge: Long? = null
 ) {
-    fun prompt(mid: String) = events[mid]?.takeIf { it.kind in setOf("permission", "question") && it.request != null && it.request !in dismissed }
-    fun display(row: ChatEntry): String {
-        if (!row.outgoing) {
-            val event = events[row.mid] ?: return row.message.text
-            return if (event.text.isBlank() && event.kind in setOf("user", "assistant")) "Empty message" else event.text
-        }
-        if (row.message.version != 4 || !row.message.text.startsWith(SessionEvents.ANSWER)) return row.message.text
-        return SessionEvents.answerLabel(row.message.text, events.values.firstOrNull { it.request == row.message.replyTo && it.kind != "closed" })
+    private val askedIds by lazy { asked.map { it.id }.toSet() }
+    fun open(row: ChatEntry) = row.id in askedIds
+    fun prompt(id: String) = asked.find { it.id == id }
+    fun kind(row: ChatEntry) = when {
+        row.outgoing -> null
+        row.type == "session.message" -> row.body.path("role").textValue()
+        row.type == "session.prompt" -> row.body.path("kind").textValue()
+        row.type == "session.closed" -> "closed"
+        else -> null
     }
-    fun kind(row: ChatEntry) = if (row.outgoing) null else events[row.mid]?.kind
+    fun display(row: ChatEntry): String {
+        if (row.outgoing && row.type == "session.answer") {
+            val index = row.body.path("index").takeIf { it.isIntegralNumber }?.intValue() ?: return "Answer: ${row.text()}"
+            val asked = rows.find { !it.outgoing && it.type == "session.prompt" && it.request() == row.request() }
+            return "Answer: ${asked?.choices()?.getOrNull(index - 1) ?: "Choice $index"}"
+        }
+        return if (row.text().isBlank() && kind(row) in setOf("user", "assistant")) "Empty message" else row.text()
+    }
     fun markdown(row: ChatEntry) = kind(row) in setOf("assistant", "agent")
     fun mine(row: ChatEntry) = row.outgoing || kind(row) == "user"
     fun heading(row: ChatEntry) = when (kind(row)) {
@@ -37,15 +68,33 @@ internal data class Conversation(
         return if (text.isBlank()) title else "$title · $text"
     }
     fun incoming() = rows.lastOrNull { !it.outgoing }
-    fun title() = session?.title ?: (incoming() ?: metadata)?.let { it.message.from ?: "Untitled task" }
-        ?: if (rows.any { it.message.threadId != null }) "Unlisted session" else "Saved reply"
-    fun label() = rows.lastOrNull()?.label ?: metadata?.label ?: session?.label.orEmpty()
+    fun title() = name ?: when {
+        state != null -> "Untitled session"
+        incoming() != null -> "Untitled task"
+        else -> "Saved reply"
+    }
+    fun status() = when {
+        state == null -> null
+        waiting && state != "ended" -> "Waiting for you"
+        else -> state.replaceFirstChar { it.uppercase() }
+    }
+    fun requests() = asked
+    fun answer(row: ChatEntry, index: Int? = null, value: String? = null): Outgoing? {
+        val request = row.takeIf(::open)?.request() ?: return null
+        return when {
+            index != null && value == null && index in 1..row.choices().size -> Outgoing(row.pair, "session.answer", row.thread, request = request, index = index)
+            index == null && row.free() && !value.isNullOrBlank() && '\u0000' !in value -> Outgoing(row.pair, "session.answer", row.thread, value, request = request)
+            else -> null
+        }
+    }
+    fun subtitle(now: Long, zone: ZoneId = ZoneId.systemDefault()) = listOfNotNull(label, status(), rows.lastOrNull()?.let { Conversations.clock(it.receivedAt, now, zone) },
+        machineAge?.let(Conversations::unseen)).joinToString(" · ")
 }
 
 internal class Families(private val threads: Map<ConversationKey, Conversation>) {
     val parents: Map<ConversationKey, ConversationKey> = buildMap {
         for ((key, thread) in threads) {
-            val parent = Conversations.sessionKey(key.pair, thread.subagent?.parent ?: continue)
+            val parent = Conversations.sessionKey(key.pair, thread.parent ?: continue)
             if (parent != key && parent in threads) put(key, parent)
         }
         val visited = mutableSetOf<ConversationKey>()
@@ -73,55 +122,75 @@ internal class Families(private val threads: Map<ConversationKey, Conversation>)
 
     fun roots() = threads.keys.filterNot { it in parents }
 
-    fun status(key: ConversationKey, now: Long): String {
-        val thread = threads[key] ?: return "unknown"
-        val session = thread.session ?: return "unknown"
-        return if (Conversations.live(session, now)) thread.subagent?.status ?: "unknown" else "unknown"
-    }
+    fun requests(key: ConversationKey) = (listOf(key) + descendants(key)).flatMap { id -> threads.getValue(id).requests().map { id to it } }
 }
 
 internal object Conversations {
-    const val HOUR_MS = 60 * 60 * 1000L
-    const val DAY_MS = 24 * HOUR_MS
-    const val LIVE_MS = 2 * HOUR_MS
+    private val time = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+    private val date = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
 
-    fun key(entry: ChatEntry) = entry.message.threadId?.let { sessionKey(entry.pair, it) } ?: ConversationKey(entry.pair, "message:${entry.mid}")
-    fun sessionKey(pair: String, threadId: String) = ConversationKey(pair, "agent:$threadId")
-    fun inbound(history: List<ChatEntry>) = history.filterNot { it.outgoing }.associate { (it.pair to it.mid) to key(it) }
+    fun sessionKey(pair: String, thread: String) = ConversationKey(pair, "agent:$thread")
+    fun noteKey(pair: String, id: String) = ConversationKey(pair, "message:$id")
+    fun thread(key: ConversationKey) = key.id.removePrefix("agent:").takeIf { it != key.id }
 
-    fun group(
-        history: List<ChatEntry>, sessions: List<SessionEntry>, inbound: Map<Pair<String, String>, ConversationKey> = inbound(history)
-    ): Map<ConversationKey, Conversation> {
-        val grouped = linkedMapOf<ConversationKey, MutableList<ChatEntry>>()
-        for (entry in history.asReversed()) {
-            val k = if (entry.outgoing && entry.message.threadId == null) {
-                inbound[entry.pair to entry.message.replyTo] ?: ConversationKey(entry.pair, "sent:${entry.mid}")
-            } else key(entry)
-            grouped.getOrPut(k) { mutableListOf() }.add(entry)
+    fun clock(receivedAt: Long, now: Long, zone: ZoneId): String {
+        val received = Instant.ofEpochMilli(receivedAt).atZone(zone)
+        return if (received.toLocalDate() == Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) time.format(received) else date.format(received)
+    }
+
+    fun unseen(machineAge: Long) = if (machineAge > EndpointClient.UNSEEN_MS) "Editor not seen for ${machineAge / 60_000} min" else null
+
+    private fun shown(row: ChatEntry) = if (row.outgoing) row.type in setOf("session.send", "session.answer", "note.reply") else Records.shown(row.type, row.body)
+
+    fun group(history: History): Map<ConversationKey, Conversation> {
+        val notes = mutableMapOf<Pair<String, String?>, ConversationKey>()
+        val replies = mutableMapOf<Pair<String, String?>, ConversationKey>()
+        for (row in history.records) {
+            val reply = row.pair to row.body.path("reply").textValue()
+            if (!row.outgoing && row.type == "note") notes[row.pair to row.id] = replies[reply] ?: noteKey(row.pair, row.id)
+            else if (row.outgoing && row.thread == null) notes[reply]?.let { replies[row.pair to row.id] = it }
         }
-        val listed = sessions.associateBy { sessionKey(it.pair, it.threadId) }
-        return grouped.mapValues { SessionEvents.conversation(it.value.asReversed()).copy(session = listed[it.key]) }
-            .filterValues { it.rows.isNotEmpty() || it.session != null || it.subagent != null } +
-            listed.filterKeys { it !in grouped }.mapValues { Conversation(emptyList(), it.value) }
+        val grouped = mutableMapOf<ConversationKey, MutableList<ChatEntry>>()
+        val recent = linkedSetOf<ConversationKey>()
+        for (row in history.records.asReversed()) {
+            val key = notes[row.pair to row.id] ?: when {
+                row.thread != null -> sessionKey(row.pair, row.thread)
+                row.outgoing -> notes[row.pair to row.body.path("reply").textValue()] ?: ConversationKey(row.pair, "sent:${row.id}")
+                else -> continue
+            }
+            grouped.getOrPut(key) { mutableListOf() }.add(row)
+            if (shown(row)) recent.add(key)
+        }
+        val closed = history.closed.groupBy({ it.pair to it.thread }, { it.request })
+        val stored = history.threads.associateBy { sessionKey(it.pair, it.thread) }
+        val listed = history.sessions.flatMap { (pair, sessions) -> sessions.items.map { sessionKey(pair, it.thread) to it } }.toMap()
+        val keys = recent + listed.keys + stored.keys + grouped.keys
+        val all = keys.associateWith { key ->
+            val records = grouped[key].orEmpty().asReversed()
+            val rows = records.filter(::shown)
+            val label = history.labels[key.pair].orEmpty()
+            val thread = thread(key) ?: return@associateWith Conversation(rows, label,
+                rows.mapNotNull { row -> row.body.path("title").textValue()?.takeIf { !row.outgoing && Records.title(it) } }.lastOrNull(), composer = rows.any { !it.outgoing })
+            val sessions = history.sessions[key.pair]
+            val item = listed[key]
+            val parent = if (item != null) item.parent else stored[key]?.parent
+            val ended = Prompts.ended(records, sessions, item)
+            Conversation(rows, label, item?.title ?: stored[key]?.title, parent, item?.status ?: if (ended) "ended" else "unknown", item?.open?.isNotEmpty() == true,
+                parent == null && (if (sessions == null) rows.any { !it.outgoing } else item != null || !ended),
+                Prompts.open(records, sessions, item, closed[key.pair to thread].orEmpty().toSet()),
+                history.machineAge[key.pair])
+        }
+        val family = Families(all)
+        return all.filter { (key, chat) -> chat.rows.isNotEmpty() || key in listed || family.descendants(key).any { all.getValue(it).rows.isNotEmpty() } }
     }
 
-    fun live(session: SessionEntry, now: Long) = now - session.listedAt in -DAY_MS until LIVE_MS
-
-    fun compose(pair: String, offered: SessionEntry?, target: ChatEntry?, text: String, now: Long, mirrored: Boolean = false): Outgoing? = when {
-        SessionEvents.reserved(text) -> null
-        mirrored && target?.message?.threadId != null -> Outgoing(pair, target.mid, target.message.threadId, text)
-        offered != null -> if (live(offered, now)) Outgoing(pair, target?.mid, offered.threadId, text) else null
-        target != null -> Outgoing(target.pair, target.mid, null, text)
-        else -> null
-    }
-
-    fun listing(session: SessionEntry, now: Long): String {
-        val age = now - session.listedAt
+    fun compose(key: ConversationKey, chat: Conversation, target: ChatEntry?, text: String): Outgoing? {
+        val thread = thread(key)
         return when {
-            live(session, now) -> "Live"
-            age < 0 -> "Listed with a clock ahead of this phone"
-            age < DAY_MS -> "Listed ${age / HOUR_MS} h ago"
-            else -> "Listed ${age / DAY_MS} d ago"
+            !chat.composer -> null
+            target?.type == "note" -> Outgoing(key.pair, "note.reply", null, text, target.id)
+            thread != null -> Outgoing(key.pair, "session.send", thread, text, target?.id)
+            else -> null
         }
     }
 }

@@ -8,6 +8,7 @@ import java.net.URL
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.HttpsURLConnection
 
 private fun hex(value: String, size: Int): String = value.also { require(Regex("[0-9a-f]{$size}").matches(it)) }
@@ -54,14 +55,71 @@ interface EndpointStore {
     fun save(state: ByteArray)
 }
 
-data class InboxEntry(val mid: String, val message: Message, val pair: String = "", val label: String = "")
-data class ChatEntry(val pair: String, val label: String, val mid: String, val message: Message, val outgoing: Boolean, val pending: Boolean, val unread: Boolean)
-data class PairEntry(val label: String, val confirmed: Boolean, val pairing: Pairing, val routes: String?)
-data class SessionEntry(val pair: String, val label: String, val threadId: String, val title: String, val listedAt: Long)
-data class ReceiveResult(val pair: String, val label: String, val entry: InboxEntry?, val error: Exception?)
-class InvalidHeadException(cause: Exception) : Exception("invalid queue head; left queued for manual action", cause)
-class RelayException(val status: Int) : Exception("relay HTTP status $status")
+data class StoredRecord(
+    val pair: String, val id: String, val thread: String?, val type: String, val at: Long, val receivedAt: Long, val raw: String,
+    val outgoing: Boolean, val unread: Boolean
+)
+data class StoredThread(val pair: String, val thread: String, val title: String?, val parent: String?, val status: String?)
+data class StoredSection(val pair: String, val name: String, val sentAt: Long, val slot: Int?, val slotId: String?, val raw: String?)
+data class StoredClosure(val pair: String, val thread: String, val request: String)
+data class StreamPart(val stream: String, val part: Int, val total: Int, val data: String)
+data class Inbound(val seq: Long, val batchIds: Set<String>)
 
+interface RecordStore {
+    fun open(create: Boolean)
+    fun <T> transaction(work: () -> T): T
+    fun records(): List<StoredRecord>
+    fun recordThreads(pair: String): Set<String>
+    fun insert(record: StoredRecord): Boolean
+    fun markRead(pair: String, ids: Set<String>)
+    fun markUnread(pair: String, ids: Set<String>)
+    fun markAlerted(pair: String, id: String): Boolean
+    fun closed(): List<StoredClosure>
+    fun close(closure: StoredClosure)
+    fun skipped(pair: String): Set<String>
+    fun replaceSkipped(pair: String, ids: Set<String>)
+    fun deleteReceivedBefore(time: Long, kept: Set<Pair<String, String>>)
+    fun threads(): List<StoredThread>
+    fun putThread(thread: StoredThread)
+    fun deleteThread(pair: String, thread: String)
+    fun sections(): List<StoredSection>
+    fun putSection(section: StoredSection)
+    fun parts(pair: String): List<StreamPart>
+    fun replaceParts(pair: String, parts: List<StreamPart>)
+    fun inbound(pair: String): Inbound
+    fun putInbound(pair: String, inbound: Inbound)
+    fun pairs(): Set<String>
+    fun deletePair(pair: String)
+    var retained: Long
+}
+
+data class ChatEntry(
+    val pair: String, val label: String, val id: String, val type: String, val thread: String?, val at: Long, val receivedAt: Long,
+    val body: ObjectNode, val outgoing: Boolean, val pending: Boolean, val unread: Boolean
+)
+data class PairEntry(val label: String, val confirmed: Boolean, val pairing: Pairing, val routes: String?)
+data class History(
+    val records: List<ChatEntry>, val threads: List<StoredThread>, val sessions: Map<String, Sessions>, val machineAge: Map<String, Long>,
+    val labels: Map<String, String>, val closed: List<StoredClosure>
+)
+class Snapshot(val order: Long, val pairs: List<PairEntry>, val history: History)
+class Turn(val fresh: Set<String>, val changed: Boolean, val more: Boolean, val dropped: Int, val stale: Int, val error: Exception?)
+class RelayException(val status: Int) : Exception("relay HTTP status $status")
+object Prompts {
+    private fun request(row: ChatEntry): String? = row.body.path("request").textValue()
+    fun ended(records: List<ChatEntry>, sessions: Sessions?, item: SessionItem?) =
+        item == null && sessions != null && sessions.cut == 0L && records.none { !it.outgoing && it.at >= sessions.sentAt }
+    fun withdrawn(item: SessionItem?, at: Long, request: String) = item?.open != null && item.asOf > at && request !in item.open
+    fun open(records: List<ChatEntry>, sessions: Sessions?, item: SessionItem?, closed: Set<String>): List<ChatEntry> {
+        if (ended(records, sessions, item)) return emptyList()
+        val answered = records.filter { if (it.outgoing) it.type == "session.answer" else it.type == "session.closed" }.mapNotNull(::request).toSet()
+        val asked = mutableSetOf<String>()
+        return records.filter { row ->
+            val id = request(row).takeIf { !row.outgoing && row.type == "session.prompt" }
+            id != null && asked.add(id) && id !in answered && id !in closed && !withdrawn(item, row.at, id)
+        }
+    }
+}
 object Labels {
     const val MAX_PAIRS = 16
     private val excluded = intArrayOf(
@@ -86,19 +144,38 @@ object Labels {
 }
 
 class EndpointClient private constructor(
-    private val store: EndpointStore, private val connect: (URL) -> HttpsURLConnection, private val now: () -> Long, marker: Boolean
+    private val store: EndpointStore, private val records: RecordStore, private val connect: (URL) -> HttpsURLConnection,
+    private val now: () -> Long, marker: Boolean
 ) : AutoCloseable {
-    constructor(store: EndpointStore) : this(store, { it.openConnection() as HttpsURLConnection }, System::currentTimeMillis, true)
-    internal constructor(store: EndpointStore, connect: (URL) -> HttpsURLConnection) : this(store, connect, System::currentTimeMillis, true)
-    internal constructor(store: EndpointStore, connect: (URL) -> HttpsURLConnection, now: () -> Long) : this(store, connect, now, true)
+    constructor(store: EndpointStore, records: RecordStore) : this(store, records, { it.openConnection() as HttpsURLConnection }, System::currentTimeMillis, true)
+    internal constructor(store: EndpointStore, records: RecordStore, connect: (URL) -> HttpsURLConnection) : this(store, records, connect, System::currentTimeMillis, true)
+    internal constructor(store: EndpointStore, records: RecordStore, connect: (URL) -> HttpsURLConnection, now: () -> Long) : this(store, records, connect, now, true)
+    private class Slot(val n: Int, val id: String, val age: Long)
+    private class SlotRead(val slot: Slot, val mid: String?, val section: Section?)
+    private data class Batch(val fresh: Set<String>, val more: Boolean, val dropped: Int, val stale: Int, val error: Exception?)
+    private data class Response(val status: Int, val body: ByteArray, val headers: Map<String?, List<String>>) {
+        fun header(name: String): String {
+            val values = headers.entries.filter { it.key?.equals(name, true) == true }.flatMap { it.value }
+            require(values.size == 1); return values.single()
+        }
+    }
     private var state: ObjectNode? = null
-    private val rosterFailures = mutableMapOf<String, Exception>()
+    private val routes = mutableMapOf<String, ReentrantLock>()
+    private val unreported = mutableSetOf<String>()
+    private val machine = mutableMapOf<String, Pair<Long, Long>>()
     private var closed = false
     private var released = false
+    private var taken = 0L
     init {
         require(marker)
         synchronized(active) { require(active.add(store)) { "store already has an active client" } }
-        try { state = store.load()?.let { validateState(it) } } catch (error: Exception) { synchronized(active) { active.remove(store) }; throw error }
+        try {
+            val loaded = store.load()?.let { validateState(it) }
+            state = loaded?.first
+            records.open(loaded == null || loaded.second)
+            if (loaded != null && loaded.second) persist(loaded.first)
+            repair()
+        } catch (error: Exception) { synchronized(active) { active.remove(store) }; throw error }
     }
     @Synchronized override fun close() {
         closed = true
@@ -106,16 +183,19 @@ class EndpointClient private constructor(
     }
     private fun open() { check(!closed) { "client closed or persistence failed" } }
     private fun current(): ObjectNode { open(); return state ?: emptyState() }
-    private fun emptyState(): ObjectNode = StrictJson.objectNode().put("v", 2).also { it.putArray("pairs"); it.putArray("history") }
-    private fun historyOf(node: ObjectNode): ArrayNode = node.get("history") as ArrayNode
+    private fun emptyState(): ObjectNode = StrictJson.objectNode().put("v", 3).also { it.putArray("pairs") }
     private fun entries(node: ObjectNode = current()): List<ObjectNode> = (node.get("pairs") as ArrayNode).map { it as ObjectNode }
     private fun pairingOf(entry: ObjectNode): Pairing = Pairing.parse(StrictJson.bytes(objectField(entry, "pairing")))
     private fun entryFor(node: ObjectNode, pair: String): ObjectNode =
         requireNotNull(entries(node).find { pairingOf(it).pair == pair }) { "unknown pair" }
     private fun describe(entry: ObjectNode): PairEntry = PairEntry(StrictJson.string(entry, "label"), entry.get("confirmed").booleanValue(),
         pairingOf(entry), entry.get("routes").takeUnless { it.isNull }?.let { StrictJson.text(it) })
+    private fun paired(pair: String) = !closed && entries().any { pairingOf(it).pair == pair }
+    private fun <T> stored(work: () -> T): T = try { work() } catch (error: Exception) { closed = true; throw error }
 
     @Synchronized fun pairs(): List<PairEntry> = entries().map(::describe)
+
+    @Synchronized fun snapshot(): Snapshot = Snapshot(++taken, pairs(), history())
 
     private fun admissible(old: ObjectNode, label: String, pair: Pairing) {
         fun refuse(condition: Boolean, reason: PairRefusal.Reason, message: String) { if (!condition) throw PairRefusal(reason, message) }
@@ -126,6 +206,7 @@ class EndpointClient private constructor(
         refuse(existing.none { Labels.normalized(StrictJson.string(it, "label")) == Labels.normalized(label) }, PairRefusal.Reason.DUPLICATE_LABEL, "duplicate label")
         val own = listOf(pair.pair, pair.send.route, pair.receive.route, pair.send.token, pair.receive.token, pair.send.key, pair.receive.key)
         refuse(own.toSet().size == own.size, PairRefusal.Reason.INVALID, "pair reuses a value internally")
+        refuse(old.path("removed").none { it.textValue() == pair.pair }, PairRefusal.Reason.REMOVED, "this pair was removed from this phone; pair again from the machine")
         val taken = existing.map(::pairingOf).flatMap { listOf(it.pair, it.send.route, it.receive.route, it.send.token, it.receive.token, it.send.key, it.receive.key) }.toSet()
         refuse(own.none { it in taken }, PairRefusal.Reason.INVALID, "pair collides with an existing pair")
     }
@@ -141,7 +222,7 @@ class EndpointClient private constructor(
         val entry = (next.get("pairs") as ArrayNode).addObject()
         entry.put("label", label).put("confirmed", confirmed).set<ObjectNode>("pairing", pair.json())
         if (routeNode == null) entry.putNull("routes") else entry.set<ObjectNode>("routes", routeNode)
-        entry.put("reserved", 0).putArray("inbox")
+        entry.put("reserved", 0)
         persist(next)
         return pair
     }
@@ -159,298 +240,409 @@ class EndpointClient private constructor(
 
     @Synchronized fun removePair(pair: String) {
         val next = current().deepCopy()
-        val list = next.get("pairs") as ArrayNode
         val index = entries(next).indexOfFirst { pairingOf(it).pair == pair }
         require(index >= 0) { "unknown pair" }
-        list.remove(index)
-        val history = historyOf(next)
-        for (i in history.size() - 1 downTo 0) if (history[i]["pair"].textValue() == pair) history.remove(i)
+        if ((next.get("pairs") as ArrayNode).remove(index).get("confirmed").booleanValue()) (next.get("removed") as? ArrayNode ?: next.putArray("removed")).add(pair)
         persist(next)
-        rosterFailures.remove(pair)
+        stored { records.deletePair(pair) }
+        unreported.remove(pair)
+        machine.remove(pair)
     }
 
     private fun persist(next: ObjectNode) {
         try { store.save(StrictJson.bytes(next)); state = next } catch (error: Exception) { closed = true; throw error }
     }
-    private fun direction(pair: Pairing, sending: Boolean): String = if ((pair.role == "editor") == sending) "editor-to-app" else "app-to-editor"
     private fun confirmedEntry(node: ObjectNode, pair: String): ObjectNode = entryFor(node, pair).also { require(it.get("confirmed").booleanValue()) { "pair not confirmed" } }
+    private fun identifier() = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+    private fun outgoingRow(pair: String, record: ObjectNode) = StoredRecord(pair, StrictJson.string(record, "id"), record.get("thread")?.textValue(),
+        StrictJson.string(record, "type"), record.get("at").longValue(), record.get("at").longValue(), StrictJson.line(record), outgoing = true, unread = false)
 
-    @Synchronized fun send(pair: String, message: Message): String {
-        require(message.seq == null) { "the client assigns seq and sent_at" }
+    private fun sendable(record: ObjectNode): Boolean {
+        val body = record.get("body") as ObjectNode
+        val names = body.fieldNames().asSequence().toSet()
+        val text = body.get("text")?.takeIf { it.isTextual }?.let { StrictJson.utf8(it.textValue()).size <= Records.MAX_TEXT } == true
+        val reply = body.get("reply")?.let { it.isTextual && Regex("[0-9a-f]{32}").matches(it.textValue()) }
+        return Records.valid(record) && when (record.get("type").textValue()) {
+            "session.send" -> text && (names == setOf("text") || names == setOf("text", "reply") && reply == true)
+            "note.reply" -> text && names == setOf("text", "reply") && reply == true
+            "session.answer" -> true
+            else -> false
+        }
+    }
+
+    @Synchronized fun send(pair: String, type: String, thread: String?, body: ObjectNode): String {
         val old = current(); val entry = confirmedEntry(old, pair); require(!entry.has("pending")) { "retry pending send first" }
         val pairing = pairingOf(entry)
-        val count = entry.get("reserved").longValue(); require(count < Message.MAX_SEQ) { "direction key reservation limit reached" }
+        val count = entry.get("reserved").longValue(); require(count < Chunk.MAX_SEQ) { "direction key reservation limit reached" }
+        val time = now()
+        val record = StrictJson.objectNode().put("type", type).put("id", identifier())
+        thread?.let { record.put("thread", it) }
+        record.put("at", time).set<ObjectNode>("body", body.deepCopy())
+        require(sendable(record)) { "invalid record" }
+        val chunk = Chunk(count + 1, time, identifier(), 1, 1, "[${StrictJson.line(record)}]")
+        require(StrictJson.bytes(chunk.json()).size <= Codec.MAX_PLAINTEXT) { "record exceeds one chunk" }
         val reserved = old.deepCopy(); entryFor(reserved, pair).put("reserved", count + 1)
         persist(reserved)
-        val outgoing = if (message.version == 4) Message(message.text, message.replyTo, threadId = message.threadId, seq = count + 1, sentAt = now()) else message
-        val mid = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
-        val envelope = Codec.encode(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, direction(pairing, true)), outgoing)
+        val mid = identifier()
+        val envelope = Codec.encodeChunk(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, "app-to-editor"), chunk)
         val pending = reserved.deepCopy()
-        entryFor(pending, pair).set<ObjectNode>("pending", StrictJson.objectNode().put("mid", mid).put("envelope", envelope))
-        appendOutgoing(pending, pair, mid, outgoing)
+        entryFor(pending, pair).set<ObjectNode>("pending", StrictJson.objectNode().put("mid", mid).put("envelope", envelope).set("record", record))
         persist(pending)
-        return retryPair(pair)!!
+        stored { records.insert(outgoingRow(pair, record)) }
+        retryPair(pair)
+        return record.get("id").textValue()
     }
+
+    @Synchronized fun pending(pair: String): String? = entryFor(current(), pair).path("pending").path("record").path("id").textValue()
 
     @Synchronized fun retry(): Map<String, Exception?> = entries().filter { it.has("pending") }.associate { entry ->
         val pair = pairingOf(entry).pair
         pair to runCatching { retryPair(pair) }.exceptionOrNull()?.let { it as? Exception ?: throw it }
     }
 
-    private fun retryPair(pair: String): String? {
-        val old = current(); val entry = entryFor(old, pair); if (!entry.has("pending")) return null
-        val pairing = pairingOf(entry); val pending = objectField(entry, "pending"); val mid = StrictJson.string(pending, "mid")
-        request(pairing, pairing.send, "POST", "/$mid", StrictJson.utf8(StrictJson.string(pending, "envelope")))
+    private fun retryPair(pair: String) {
+        val old = current(); val entry = entryFor(old, pair); if (!entry.has("pending")) return
+        val pairing = pairingOf(entry); val pending = objectField(entry, "pending")
+        request(pairing, pairing.send, "POST", "/${StrictJson.string(pending, "mid")}", StrictJson.utf8(StrictJson.string(pending, "envelope")))
         val next = old.deepCopy(); entryFor(next, pair).remove("pending"); persist(next)
-        return mid
     }
 
-    private fun savedMessage(item: ObjectNode): Message = Message.saved(objectField(item, "message"))
-    private fun appendOutgoing(node: ObjectNode, pair: String, mid: String, message: Message) {
-        historyOf(node).addObject().put("pair", pair).put("mid", mid).set<ObjectNode>("message", message.json())
-    }
-    private fun inboxOf(entry: ObjectNode): List<InboxEntry> {
-        val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
-        return entry.get("inbox").map { InboxEntry(StrictJson.string(it as ObjectNode, "mid"), savedMessage(it), pair, label) }
-    }
-    @Synchronized fun inbox(): List<InboxEntry> = entries().flatMap(::inboxOf)
-    private fun rosterOf(entry: ObjectNode): Roster? = entry.get("roster")?.let { require(it is ObjectNode); Roster.parse(it) }
+    private fun machineAge(pair: String): Long? = machine[pair]?.let { (age, observed) -> age + (now() - observed).coerceAtLeast(0) }
+    private fun unseenMinutes(pair: String): Long? = machineAge(pair)?.takeIf { it > UNSEEN_MS }?.let { it / 60_000 }
 
-    @Synchronized fun sessions(): List<SessionEntry> = entries().flatMap { entry ->
-        val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
-        val roster = rosterOf(entry) ?: return@flatMap emptyList()
-        roster.sessions.map { SessionEntry(pair, label, it.threadId, it.from, roster.sentAt) }
+    @Synchronized fun history(): History {
+        val known = entries().associate { pairingOf(it).pair to it }
+        val labels = known.mapValues { StrictJson.string(it.value, "label") }
+        val unsent = known.mapValues { it.value.path("pending").path("record").path("id").textValue() }
+        val rows = stored { records.records() }.filter { it.pair in known }.map { entry(it, labels.getValue(it.pair), it.outgoing && unsent[it.pair] == it.id) }
+        return History(rows, stored { records.threads() }.filter { it.pair in known }, stored { lists() }.filterKeys { it in known },
+            known.keys.mapNotNull { pair -> machineAge(pair)?.let { pair to it } }.toMap(), labels, stored { records.closed() }.filter { it.pair in known })
     }
 
-    @Synchronized fun rosterErrors(): Map<String, Exception> = rosterFailures.toMap()
+    private fun entry(row: StoredRecord, label: String, pending: Boolean) = ChatEntry(row.pair, label, row.id, row.type, row.thread, row.at, row.receivedAt,
+        StrictJson.tree(row.raw).get("body") as ObjectNode, row.outgoing, pending, row.unread)
 
-    @Synchronized fun history(): List<ChatEntry> {
-        val node = current()
-        val pairs = entries(node).associateBy { pairingOf(it).pair }
-        val received = inbox().associateBy { it.pair to it.mid }
-        return historyOf(node).map { row ->
-            val pair = StrictJson.string(row as ObjectNode, "pair"); val mid = StrictJson.string(row, "mid")
-            val entry = pairs.getValue(pair)
-            val outgoing = row.has("message")
-            val message = if (outgoing) savedMessage(row) else received.getValue(pair to mid).message
-            ChatEntry(pair, StrictJson.string(entry, "label"), mid, message, outgoing,
-                outgoing && entry.path("pending").path("mid").textValue() == mid, row.path("unread").booleanValue())
-        }
+    private fun lists(): Map<String, Sessions> = records.sections().filter { it.name == "sessions" && it.raw != null }
+        .associate { it.pair to Sessions.parse(StrictJson.tree(it.raw!!), it.sentAt) }
+
+    @Synchronized fun alertOnce(pair: String, ids: Set<String>): Set<String> {
+        open()
+        if (ids.isEmpty()) return ids
+        return stored { records.transaction { ids.filter { records.markAlerted(pair, it) }.toSet().also { records.markUnread(pair, it) } } }
     }
 
-    @Synchronized fun markRead(pair: String, mids: Set<String>) {
-        val old = current()
-        val indices = historyOf(old).withIndex().filter { (_, row) ->
-            row.path("unread").booleanValue() && row["pair"].textValue() == pair && row["mid"].textValue() in mids
-        }
-        if (indices.isEmpty()) return
-        val next = old.deepCopy()
-        indices.forEach { (i, _) -> (historyOf(next)[i] as ObjectNode).put("unread", false) }
-        persist(next)
+    @Synchronized fun markRead(pair: String, ids: Set<String>) {
+        open()
+        if (ids.isNotEmpty()) stored { records.markRead(pair, ids) }
     }
 
-    @Synchronized fun receive(): List<ReceiveResult> = drain(1) { true }
-
-    @Synchronized fun drain(limit: Int, active: () -> Boolean): List<ReceiveResult> {
-        require(limit > 0)
-        rosterFailures.clear()
-        val results = mutableListOf<ReceiveResult>()
-        for (entry in entries()) {
-            if (!entry.get("confirmed").booleanValue()) continue
-            val pair = pairingOf(entry).pair; val label = StrictJson.string(entry, "label")
-            for (attempt in 0 until limit) {
-                if (!active() || closed) return results
-                val result = try { ReceiveResult(pair, label, receivePair(pair), null) }
-                    catch (error: Exception) { ReceiveResult(pair, label, null, error) }
-                results.add(result)
-                if (result.entry == null) break
-            }
-            if (!active() || closed) return results
-            try { latestPair(pair) } catch (error: Exception) { rosterFailures[pair] = error }
-        }
-        return results
-    }
-
-    private fun latestPair(pair: String) {
-        val old = current(); val oldEntry = entryFor(old, pair); val pairing = pairingOf(oldEntry)
-        val response = request(pairing, pairing.receive, "GET", "/latest", accepted = setOf(200, 204, 404, 405))
-        if (response.status != 200) return
-        val mid = hex(response.header("message-id"), 32)
-        require(response.header("content-type") == "application/octet-stream")
-        require(response.body.all { it.toInt() in 0..127 })
-        val roster = Codec.decodeRoster(Codec.key(pairing.receive.key), Context(pairing.pair, pairing.receive.route, mid, direction(pairing, false)),
-            response.body.toString(Charsets.US_ASCII))
-        val stored = rosterOf(oldEntry)
-        if (stored != null && roster.sentAt <= stored.sentAt && stored.sentAt - now() <= ROSTER_AHEAD_MS) return
-        val next = old.deepCopy()
-        entryFor(next, pair).set<ObjectNode>("roster", roster.json())
-        persist(next)
-    }
-
-    private fun receivePair(pair: String): InboxEntry? {
-        val old = current(); val oldEntry = entryFor(old, pair); val pairing = pairingOf(oldEntry); val label = StrictJson.string(oldEntry, "label")
-        val response = request(pairing, pairing.receive, "GET", oversize = ::InvalidHeadException)
-        if (response.status == 204) return null
-        val entry: InboxEntry
-        val token: String
+    fun poll(pair: String, wait: Int?): Turn {
+        val route = synchronized(routes) { routes.getOrPut(pair) { ReentrantLock() } }
+        route.lock()
         try {
-            val mid = hex(response.header("message-id"), 32); token = hex(response.header("ack-token"), 32)
-            require(response.header("content-type") == "application/octet-stream")
-            require(response.body.all { it.toInt() in 0..127 })
-            val message = Codec.decode(Codec.key(pairing.receive.key), Context(pairing.pair, pairing.receive.route, mid, direction(pairing, false)), response.body.toString(Charsets.US_ASCII))
-            entry = InboxEntry(mid, message, pair, label)
-            val existing = inboxOf(oldEntry).find { it.mid == mid }
-            if (existing != null) require(StrictJson.bytes(existing.message.json()).contentEquals(StrictJson.bytes(message.json())))
-        } catch (error: Exception) { throw InvalidHeadException(error) }
-        if (inboxOf(oldEntry).none { it.mid == entry.mid }) {
-            val next = old.deepCopy()
-            (entryFor(next, pair).get("inbox") as ArrayNode).add(StrictJson.objectNode().put("mid", entry.mid).set<ObjectNode>("message", entry.message.json()))
-            historyOf(next).addObject().put("pair", pair).put("mid", entry.mid).put("unread", true)
-            persist(next)
-        }
-        request(pairing, pairing.receive, "DELETE", ack = token)
-        return entry
+            var failure: Exception? = null
+            val sections = try { slots(pair) } catch (error: Exception) {
+                if (synchronized(this) { closed }) throw error
+                failure = error
+                false
+            }
+            if (sections) synchronized(this) { unreported.add(pair) }
+            val batch = batch(pair, wait)
+            val changed = synchronized(this) { unreported.remove(pair) }
+            return Turn(batch.fresh, changed || batch.fresh.isNotEmpty(), batch.more, batch.dropped, batch.stale, batch.error ?: failure)
+        } finally { route.unlock() }
     }
-    private data class Response(val status: Int, val body: ByteArray, val headers: Map<String?, List<String>>) {
-        fun header(name: String): String {
-            val values = headers.entries.filter { it.key?.equals(name, true) == true }.flatMap { it.value }
-            require(values.size == 1); return values.single()
+
+    private fun listing(body: ByteArray): List<Slot> {
+        val slots = StrictJson.parse(body).get("slots")
+        require(slots is ArrayNode && slots.size() <= SLOTS)
+        return slots.map { item ->
+            require(item is ObjectNode)
+            Slot(StrictJson.long(item, "n", 0L until SLOTS).toInt(), hex(StrictJson.string(item, "id"), 32), StrictJson.long(item, "age", 0..Long.MAX_VALUE / 1000))
         }
     }
+
+    private fun slots(pair: String): Boolean {
+        val pairing = synchronized(this) { pairingOf(confirmedEntry(current(), pair)) }
+        val response = request(pairing, pairing.receive, "GET", "/slots", accepted = setOf(200, 404, 405), limit = 4096)
+        if (response.status != 200) return false
+        val listed = listing(response.body)
+        val (held, passed) = synchronized(this) {
+            open()
+            stored { records.sections().filter { it.pair == pair && it.slot != null }.map { it.slot to it.slotId }.toSet() to records.skipped(pair) }
+        }
+        val key = Codec.key(pairing.receive.key)
+        val reads = listed.filter { (it.n to it.id) !in held && it.id !in passed }.map { slot ->
+            val read = request(pairing, pairing.receive, "GET", "/slots/${slot.n}", accepted = setOf(200, 204, 404))
+            if (read.status != 200) SlotRead(slot, null, null) else runCatching {
+                val mid = hex(read.header("message-id"), 32)
+                require(read.header("content-type") == "application/octet-stream")
+                val section = Codec.decodeSection(key, Context(pairing.pair, pairing.receive.route, mid, "editor-to-app"), read.body.toString(Charsets.ISO_8859_1))
+                if (section.name == "sessions") Sessions.parse(section.body, section.sentAt)
+                SlotRead(slot, mid, section)
+            }.getOrElse { SlotRead(slot, null, null) }
+        }
+        return synchronized(this) {
+            if (!paired(pair)) return false
+            val live = listed.map { it.id }.toSet() + reads.mapNotNull { it.mid }
+            val unseen = unseenMinutes(pair)
+            var changed = false
+            stored {
+                records.transaction {
+                    val before = records.skipped(pair)
+                    val skipped = before.toMutableSet()
+                    for (read in reads) {
+                        if (read.mid != null && read.section != null && accept(pair, read.slot.n, read.mid, read.section)) changed = true
+                        else skipped.addAll(listOfNotNull(read.slot.id, read.mid))
+                    }
+                    val numbers = listed.map { it.n }.toSet()
+                    for (section in records.sections()) if (section.pair == pair && section.slot != null && section.slot !in numbers) {
+                        records.putSection(vacated(section))
+                        if (section.name != "sessions") changed = true
+                    }
+                    skipped.retainAll(live)
+                    if (skipped != before) records.replaceSkipped(pair, skipped)
+                }
+            }
+            val slot = stored { records.sections() }.find { it.pair == pair && it.name == "machine" }?.slot?.let { n -> listed.find { it.n == n } }
+            if (slot == null) machine.remove(pair) else machine[pair] = slot.age * 1000 to now()
+            changed || unseen != unseenMinutes(pair)
+        }
+    }
+
+    private fun vacated(section: StoredSection) = section.copy(slot = null, slotId = null, raw = section.raw.takeIf { section.name == "sessions" })
+
+    private fun withdraw(pair: String, sessions: Sessions, prompts: List<StoredRecord>) {
+        val listed = sessions.items.filter { it.open != null }.associateBy { it.thread }
+        for (row in prompts) {
+            val request = (StrictJson.tree(row.raw).get("body") as ObjectNode).path("request").textValue() ?: continue
+            if (row.thread != null && Prompts.withdrawn(listed[row.thread], row.at, request)) records.close(StoredClosure(pair, row.thread, request))
+        }
+    }
+
+    private fun accept(pair: String, slot: Int, mid: String, section: Section): Boolean {
+        val stored = records.sections().filter { it.pair == pair }
+        val kept = stored.find { it.name == section.name }
+        if (kept != null && section.sentAt <= kept.sentAt && kept.sentAt - now() <= AHEAD_MS) return false
+        stored.filter { it.slot == slot && it.name != section.name }.forEach { records.putSection(vacated(it)) }
+        records.putSection(StoredSection(pair, section.name, section.sentAt, slot, mid, StrictJson.line(section.body)))
+        if (section.name == "sessions") {
+            val sessions = Sessions.parse(section.body, section.sentAt)
+            for (item in sessions.items) records.putThread(StoredThread(pair, item.thread, item.title, item.parent, item.status))
+            if (sessions.items.any { it.open != null }) withdraw(pair, sessions, records.records().filter { it.pair == pair && !it.outgoing && it.type == "session.prompt" })
+            dropEnded(pair, sessions)
+        }
+        return true
+    }
+
+    private fun dropEnded(pair: String, sessions: Sessions) {
+        if (sessions.cut != 0L) return
+        val kept = sessions.items.map { it.thread }.toSet() + records.recordThreads(pair)
+        records.threads().filter { it.pair == pair && it.thread !in kept }.forEach { records.deleteThread(pair, it.thread) }
+    }
+
+    private fun retain() {
+        val time = now()
+        if (time - records.retained in 0 until DAY_MS) return
+        val unsent = state?.let { node -> entries(node).mapNotNull { entry -> entry.path("pending").path("record").path("id").textValue()?.let { pairingOf(entry).pair to it } } }
+        records.deleteReceivedBefore(time - RETENTION_MS, unsent.orEmpty().toSet() + openPrompts(time - RETENTION_MS))
+        records.retained = time
+        for ((pair, sessions) in lists()) dropEnded(pair, sessions)
+    }
+
+    private fun openPrompts(before: Long): Set<Pair<String, String>> {
+        val rows = records.records()
+        val old = rows.filter { !it.outgoing && it.type == "session.prompt" && it.thread != null && it.receivedAt < before }.map { it.pair to it.thread }.toSet()
+        if (old.isEmpty()) return emptySet()
+        val lists = lists()
+        val closed = records.closed().groupBy({ it.pair to it.thread }, { it.request })
+        return rows.filter { (it.pair to it.thread) in old }.groupBy { it.pair to it.thread }.flatMap { (thread, stored) ->
+            val sessions = lists[thread.first]
+            Prompts.open(stored.map { entry(it, "", false) }, sessions, sessions?.items?.find { it.thread == thread.second }, closed[thread].orEmpty().toSet()).map { it.pair to it.id }
+        }.toSet()
+    }
+
+    private fun repair() {
+        val known = state?.let { node -> entries(node).associateBy { pairingOf(it).pair } }.orEmpty()
+        records.transaction {
+            (records.pairs() - known.keys).forEach(records::deletePair)
+            for ((pair, entry) in known) if (entry.has("pending")) records.insert(outgoingRow(pair, objectField(objectField(entry, "pending"), "record")))
+            retain()
+        }
+    }
+
+    private fun batch(pair: String, wait: Int?): Batch {
+        val pairing = synchronized(this) { pairingOf(confirmedEntry(current(), pair)) }
+        val response = request(pairing, pairing.receive, "GET", "?max=${Frames.MAX_COUNT}" + wait?.let { "&wait=$it" }.orEmpty(), limit = Frames.MAX_BODY,
+            readTimeout = if (wait == null) 10_000 else 15_000)
+        if (response.status == 204) return Batch(emptySet(), false, 0, 0, null)
+        require(response.header("content-type") == "application/octet-stream")
+        val frames = Frames.parse(response.body)
+        val saved = synchronized(this) {
+            if (!paired(pair)) return Batch(emptySet(), false, 0, 0, null)
+            stored { records.transaction { save(pairing, frames).also { retain() } } }
+        }
+        val error = try { request(pairing, pairing.receive, "DELETE", ack = frames.last().ack); null } catch (error: Exception) { error }
+        return saved.copy(error = error)
+    }
+
+    private fun save(pairing: Pairing, frames: List<Frame>): Batch {
+        val pair = pairing.pair
+        val key = Codec.key(pairing.receive.key)
+        val inbound = records.inbound(pair)
+        var high = inbound.seq
+        var parts = records.parts(pair)
+        val fresh = mutableSetOf<String>()
+        var dropped = 0
+        var stale = 0
+        for (frame in frames) {
+            if (frame.id in inbound.batchIds) continue
+            val chunk = try { Codec.decodeChunk(key, Context(pair, pairing.receive.route, frame.id, "editor-to-app"), frame.envelope) }
+                catch (_: Exception) { dropped++; continue }
+            if (chunk.seq <= high) { stale++; continue }
+            high = chunk.seq
+            val earlier = parts
+            parts = emptyList()
+            val next = StreamPart(chunk.stream, chunk.part, chunk.total, chunk.data)
+            val stream = when {
+                earlier.isNotEmpty() && earlier.first().stream == chunk.stream && earlier.first().total == chunk.total && earlier.size + 1 == chunk.part -> earlier + next
+                chunk.part == 1 -> listOf(next)
+                else -> continue
+            }
+            if (stream.sumOf { StrictJson.utf8(it.data).size } > Chunk.MAX_STREAM) continue
+            if (stream.size < chunk.total) { parts = stream; continue }
+            val complete = try { Records.received(stream.joinToString("") { it.data }) } catch (_: Exception) { dropped++; continue }
+            for (received in complete) if (keep(pair, received)) fresh.add(received.record.get("id").textValue())
+        }
+        records.replaceParts(pair, parts)
+        records.putInbound(pair, Inbound(high, frames.map { it.id }.toSet()))
+        return Batch(fresh, true, dropped, stale, null)
+    }
+
+    private fun keep(pair: String, received: Received): Boolean {
+        val record = received.record
+        val type = record.get("type").textValue()
+        val thread = record.get("thread")?.textValue()?.takeIf { type != "note" }
+        val body = record.get("body") as ObjectNode
+        val row = StoredRecord(pair, record.get("id").textValue(), thread, type, record.get("at").longValue(), now(), received.raw,
+            outgoing = false, unread = Records.unread(type, body))
+        if (!records.insert(row)) return false
+        if (type == "session.prompt") lists()[pair]?.let { withdraw(pair, it, listOf(row)) }
+        val title = body.get("title")?.takeIf { it.isTextual }?.textValue()
+        val parent = body.get("parent")
+        val named = parent?.takeIf { it.isTextual }?.textValue()?.takeIf { Regex("[0-9a-f]{32}").matches(it) && it != thread }
+        if (type == "session.info" && thread != null && title != null && Records.title(title) && (parent == null || named != null)) {
+            val status = records.threads().find { it.pair == pair && it.thread == thread }?.status
+            records.putThread(StoredThread(pair, thread, title, named, status))
+        }
+        return true
+    }
+
     private fun request(
         pair: Pairing, credentials: Credentials, method: String, suffix: String = "", body: ByteArray? = null, ack: String? = null,
         accepted: Set<Int> = when (method) { "POST" -> setOf(201, 204); "GET" -> setOf(200, 204); else -> setOf(204) },
-        oversize: (Exception) -> Exception = { it }
+        limit: Int = Codec.MAX_ENVELOPE, readTimeout: Int = 10_000
     ): Response {
         val connection = connect(URL("${pair.origin}/v1/mailboxes/${credentials.route}$suffix"))
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 10000; connection.readTimeout = 10000
-            connection.requestMethod = method
-            connection.setRequestProperty("Authorization", "Bearer ${credentials.token}")
-            ack?.let { connection.setRequestProperty("Ack-Token", it) }
-            if (body != null) {
-                connection.setRequestProperty("Content-Type", "application/octet-stream")
-                connection.doOutput = true; connection.setFixedLengthStreamingMode(body.size)
-                connection.outputStream.use { it.write(body) }
-            }
-            val status = connection.responseCode
-            if (status !in accepted) throw RelayException(status)
-            if (status != 200 && status != 201) return Response(status, ByteArray(0), connection.headerFields)
-            val output = ByteArrayOutputStream()
-            connection.inputStream.use { input ->
-                val buffer = ByteArray(4096)
-                while (true) {
-                    val count = input.read(buffer); if (count == -1) break
-                    if (output.size() + count > 65536) {
-                        val error = IllegalArgumentException("relay response exceeds 65536 bytes")
-                        throw if (status == 200) oversize(error) else error
-                    }
-                    output.write(buffer, 0, count)
-                }
-            }
-            return Response(status, output.toByteArray(), connection.headerFields)
-        } finally { connection.disconnect() }
-    }
-    private fun validateEntry(item: ObjectNode, pair: Pairing): Message? {
-        val count = item.get("reserved"); require(count.isIntegralNumber && count.bigIntegerValue() >= java.math.BigInteger.ZERO && count.bigIntegerValue() <= java.math.BigInteger.valueOf(1048576))
-        val inbox = item.get("inbox"); require(inbox.isArray)
-        val seen = mutableSetOf<String>()
-        inbox.forEach { message ->
-            require(message is ObjectNode); StrictJson.fields(message, setOf("mid", "message"))
-            require(seen.add(hex(StrictJson.string(message, "mid"), 32)))
-            require(savedMessage(message).let { (it.from == null || pair.role == "app") && it.version != 4 })
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 10_000; connection.readTimeout = readTimeout
+        connection.requestMethod = method
+        connection.setRequestProperty("Authorization", "Bearer ${credentials.token}")
+        ack?.let { connection.setRequestProperty("Ack-Token", it) }
+        if (body != null) {
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.doOutput = true; connection.setFixedLengthStreamingMode(body.size)
+            connection.outputStream.use { it.write(body) }
         }
-        rosterOf(item)
-        if (item.has("pending")) {
-            require(count.longValue() > 0)
-            val pending = objectField(item, "pending"); StrictJson.fields(pending, setOf("mid", "envelope"))
-            val mid = hex(StrictJson.string(pending, "mid"), 32)
-            return Codec.decode(Codec.key(pair.send.key), Context(pair.pair, pair.send.route, mid, direction(pair, true)), StrictJson.string(pending, "envelope"))
+        val status = connection.responseCode
+        if (status >= 400) connection.errorStream?.close()
+        if (status !in accepted) throw RelayException(status)
+        if (status >= 400) return Response(status, ByteArray(0), connection.headerFields)
+        val output = ByteArrayOutputStream()
+        connection.inputStream.use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer); if (count == -1) break
+                require(output.size() + count <= limit) { "relay response exceeds $limit bytes" }
+                output.write(buffer, 0, count)
+            }
         }
-        return null
+        return Response(status, output.toByteArray(), connection.headerFields)
     }
 
-    private fun validateHistory(node: ObjectNode, pending: Map<String, Message>) {
-        val pairs = entries(node).associateBy { pairingOf(it).pair }
-        val incoming = pairs.mapValues { it.value["inbox"].iterator() }
-        val sent = pairs.mapValues { mutableSetOf<String>() }
-        val history = node.get("history"); require(history is ArrayNode)
-        for (row in history) {
-            require(row is ObjectNode)
-            val pair = StrictJson.string(row, "pair"); val mid = hex(StrictJson.string(row, "mid"), 32)
-            val entry = requireNotNull(pairs[pair])
-            if (row.has("message")) {
-                StrictJson.fields(row, setOf("pair", "mid", "message"))
-                val message = savedMessage(row); require(message.from == null)
-                val mids = sent.getValue(pair)
-                require(mids.add(mid) && mids.size <= entry["reserved"].longValue())
-                if (mid == entry.path("pending").path("mid").textValue()) require(message.json() == pending.getValue(pair).json())
-            } else {
-                StrictJson.fields(row, setOf("pair", "mid", "unread")); require(row["unread"].isBoolean)
-                val inbox = incoming.getValue(pair)
-                require(inbox.hasNext() && inbox.next()["mid"].textValue() == mid)
-            }
-        }
-        require(incoming.values.none { it.hasNext() })
-        for (pair in pending.keys) require(pairs.getValue(pair)["pending"]["mid"].textValue() == sent.getValue(pair).lastOrNull())
+    private fun pendingOf(item: ObjectNode, pair: Pairing, reserved: Long) {
+        val pending = objectField(item, "pending"); StrictJson.fields(pending, setOf("mid", "envelope", "record"))
+        val record = objectField(pending, "record")
+        require(reserved > 0 && sendable(record))
+        val context = Context(pair.pair, pair.send.route, hex(StrictJson.string(pending, "mid"), 32), "app-to-editor")
+        val chunk = Codec.decodeChunk(Codec.key(pair.send.key), context, StrictJson.string(pending, "envelope"))
+        require(chunk.seq <= reserved && chunk.total == 1 && Records.parse(chunk.data) == listOf(record))
     }
 
-    private fun migrate(node: ObjectNode): ObjectNode {
-        StrictJson.fields(node, setOf("v", "pairing", "reserved", "inbox"), setOf("pending")); version(node)
-        val next = emptyState()
-        val entry = (next.get("pairs") as ArrayNode).addObject()
-        entry.put("label", "Editor").put("confirmed", true).set<ObjectNode>("pairing", node.get("pairing"))
+    private fun migrate(node: ObjectNode): List<ObjectNode> {
+        StrictJson.fields(node, setOf("v", "pairing", "reserved", "inbox"), setOf("pending"))
+        val entry = StrictJson.objectNode().put("label", "Editor").put("confirmed", true)
+        entry.set<ObjectNode>("pairing", node.get("pairing"))
         entry.putNull("routes")
-        entry.set<ObjectNode>("reserved", node.get("reserved")); entry.set<ObjectNode>("inbox", node.get("inbox"))
-        if (node.has("pending")) entry.set<ObjectNode>("pending", node.get("pending"))
-        next.remove("history")
-        return next
+        entry.set<ObjectNode>("reserved", node.get("reserved"))
+        return listOf(entry)
     }
 
-    private fun validateState(bytes: ByteArray): ObjectNode {
-        val parsed = StrictJson.parse(bytes)
-        val v = parsed.get("v")
-        val node = if (v?.isIntegralNumber == true && v.bigIntegerValue() == java.math.BigInteger.ONE) migrate(parsed) else parsed
-        StrictJson.fields(node, setOf("v", "pairs"), setOf("history"))
-        require(node.get("v").isIntegralNumber && node.get("v").bigIntegerValue() == java.math.BigInteger.valueOf(2))
-        val list = node.get("pairs"); require(list is ArrayNode && list.size() <= Labels.MAX_PAIRS)
+    private fun upgrade(node: ObjectNode): List<ObjectNode> {
+        val list = node.get("pairs"); require(list is ArrayNode)
+        return list.map { item ->
+            require(item is ObjectNode && listOf("label", "confirmed", "pairing", "routes", "reserved").all(item::has))
+            item.deepCopy().retain("label", "confirmed", "pairing", "routes", "reserved")
+        }
+    }
+
+    private fun validateState(bytes: ByteArray): Pair<ObjectNode, Boolean> {
+        val node = StrictJson.parse(bytes)
+        val v = node.get("v")
+        require(v != null && v.isIntegralNumber)
+        val list = when (v.bigIntegerValue()) {
+            java.math.BigInteger.ONE -> migrate(node)
+            java.math.BigInteger.valueOf(2) -> upgrade(node)
+            java.math.BigInteger.valueOf(3) -> {
+                StrictJson.fields(node, setOf("v", "pairs"), setOf("removed"))
+                val pairs = node.get("pairs"); require(pairs is ArrayNode)
+                pairs.map { it as ObjectNode }
+            }
+            else -> throw IllegalArgumentException("unsupported state version")
+        }
+        require(list.size <= Labels.MAX_PAIRS)
         val labels = mutableSetOf<String>(); val values = mutableSetOf<String>()
         val kept = emptyState()
-        val pending = mutableMapOf<String, Message>()
-        val confirmed = mutableSetOf<String>()
         list.forEach { item ->
-            require(item is ObjectNode); StrictJson.fields(item, setOf("label", "confirmed", "pairing", "routes", "reserved", "inbox"), setOf("pending", "roster"))
+            StrictJson.fields(item, setOf("label", "confirmed", "pairing", "routes", "reserved"), setOf("pending"))
             val label = StrictJson.string(item, "label"); require(Labels.storable(label) && labels.add(label))
             require(item.get("confirmed").isBoolean)
             val pair = Pairing.parse(StrictJson.bytes(objectField(item, "pairing"))); require(pair.role == "app")
             val routes = item.get("routes"); require(routes.isNull || PairingProtocol.routes(routes, pair) == StrictJson.text(routes))
             setOf(pair.pair, pair.send.route, pair.receive.route, pair.send.token, pair.receive.token, pair.send.key, pair.receive.key).forEach { require(values.add(it)) }
-            validateEntry(item, pair)?.let { pending[pair.pair] = it }
-            if (item.get("confirmed").booleanValue()) {
-                confirmed.add(pair.pair)
-                (kept.get("pairs") as ArrayNode).add(item)
-            }
+            val reserved = StrictJson.long(item, "reserved", 0..Chunk.MAX_SEQ)
+            if (item.has("pending")) pendingOf(item, pair, reserved)
+            if (item.get("confirmed").booleanValue()) (kept.get("pairs") as ArrayNode).add(item)
         }
-        if (!node.has("history")) {
-            val history = node.putArray("history")
-            for (item in list) {
-                val pair = item["pairing"]["pair"].textValue()
-                for (row in item["inbox"]) history.addObject().put("pair", pair).put("mid", row["mid"].textValue()).put("unread", false)
-                pending[pair]?.let { appendOutgoing(node, pair, item["pending"]["mid"].textValue(), it) }
-            }
+        val current = v.bigIntegerValue() == java.math.BigInteger.valueOf(3)
+        if (current) node.get("removed")?.let { removed ->
+            require(removed is ArrayNode && removed.all { it.isTextual })
+            removed.forEach { require(values.add(hex(it.textValue(), 32))) }
+            kept.set<ObjectNode>("removed", removed)
         }
-        validateHistory(node, pending)
-        for (row in historyOf(node)) if (row["pair"].textValue() in confirmed) historyOf(kept).add(row)
-        return kept
+        return kept to !current
     }
     companion object {
-        const val ROSTER_AHEAD_MS = 2 * 60 * 60 * 1000L
+        const val SLOTS = 16
+        const val AHEAD_MS = 2 * 60 * 60 * 1000L
+        const val UNSEEN_MS = 3 * 60 * 1000L
+        const val DAY_MS = 24 * 60 * 60 * 1000L
+        const val RETENTION_MS = 30 * DAY_MS
         private val random = SecureRandom()
         private val active = Collections.newSetFromMap(IdentityHashMap<EndpointStore, Boolean>())
     }
 }
 
 class PairRefusal(val reason: Reason, message: String) : IllegalArgumentException(message) {
-    enum class Reason { INVALID, LIMIT, DUPLICATE_LABEL }
+    enum class Reason { INVALID, LIMIT, DUPLICATE_LABEL, REMOVED }
 }

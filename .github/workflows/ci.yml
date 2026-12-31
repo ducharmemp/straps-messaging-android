@@ -28,6 +28,6 @@ jobs:
           nix shell "$NIXPKGS_REF#jdk17" -c bash gradlew --no-daemon -c compile.settings.gradle clean test -Dprotocol.fixtures="$GITHUB_WORKSPACE/.messaging/rust/tests/fixtures"
       - name: Compare protocol fixtures
         run: |
-          for name in pairing-known-answer known-answer known-answer-v2 known-answer-v3 known-answer-v4 known-answer-v5; do
+          for name in pairing-known-answer known-answer-v6 known-answer-v6-section; do
             cmp "checks/src/test/resources/$name.json" ".messaging/rust/tests/fixtures/$name.json"
           done

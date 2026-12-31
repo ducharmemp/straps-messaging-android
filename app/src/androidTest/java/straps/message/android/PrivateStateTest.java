@@ -19,21 +19,34 @@ public class PrivateStateTest extends Instrumentation {
         try {
             if (counterfactual != null && !Arrays.asList("chatEmptyUser", "chatEmptyAssistant", "chatUserBody", "chatAssistantBody", "chatUserEnd", "chatAssistantStart", "chatUserReply", "chatUserStatus",
                     "chatMarkdownBold", "chatMarkdownSpeaker", "chatMarkdownCode", "chatMarkdownCodeWidth", "chatMarkdownTable",
-                    "chatMarkdownPermission", "chatMarkdownDrag", "chatMarkdownLink", "chatMarkdownOpen", "chatMarkdownAdjacent", "chatMarkdownSelect",
+                    "chatMarkdownPermission", "chatMarkdownDrag", "chatMarkdownLink", "chatMarkdownOpen", "chatMarkdownAdjacent", "chatMarkdownUnselected", "chatMarkdownSelect",
+                    "chatMachinesKept", "chatOtherPairKept", "chatOwnPairRebuilt", "chatSelectionKept", "chatOtherPairAdopted",
+                    "recordsSkipped", "recordsClosed", "recordsAlerted", "recordsUnreadAgain", "recordsClosedOrphan", "recordsAddedTables",
                     "subagentInbox", "subagentCollapsed", "subagentExpanded", "subagentTimeline", "subagentNoComposer", "subagentReview", "subagentBack",
-                    "subagentDraftSelectable", "subagentParentDraft",
+                    "subagentDraftSelectable", "subagentParentDraft", "subagentStatus",
+                    "statusListed", "statusWaiting", "statusUnseen", "statusUnseenInbox", "statusEnded", "statusRecordNewer", "statusUnknown", "statusNoSection",
+                    "requestsFocusKept", "requestsCursorKept", "requestsFocusRefresh", "requestsScrollKept", "requestsKeyboardKept", "chatRefreshIds",
+                    "recordsMissing", "recordsCorrupt", "recordsNoTables", "recordsRetentionKept",
+                    "requestsInbox", "requestsConversation", "requestsLeaf", "requestsBoth", "requestsChoices", "requestsChoiceAnswer", "requestsDraftKept", "requestsTextAnswer",
+                    "requestsClosed", "requestsInboxClosed",
+                    "bubbleWidthAssistant", "bubbleWidthPermission", "bubbleWidthQuestion", "bubbleWidthClosed", "bubbleWidthAnswered", "bubbleWidthShort",
+                    "recordsSynchronous", "recordsPrivateFile", "recordsUnique", "recordsUniquePerPair", "recordsTransaction", "recordsReopen", "recordsUpgrade", "recordsUnknownPair",
+                    "recordsRetention", "recordsRetentionDaily", "recordsUpgradeSaved", "recordsPairRemoval",
                     "notificationLaunch", "notificationIntent",
                     "notificationFresh", "notificationWarm", "notificationRemoved",
                     "refreshScheduled", "refreshPeriodic", "refreshPersisted", "refreshNetwork", "refreshCancelled",
-                    "sentReset", "implicitTarget", "emptyTarget", "explicitTarget", "switchPreview", "replyIme", "anchored", "scrollRestored", "unseen", "threadRows", "timeline", "draftIsolation", "draftRestored", "replyText", "selection", "ime", "input", "composer", "send", "restored", "legacy", "titles", "button", "routing", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
+                    "sentReset", "implicitTarget", "emptyTarget", "explicitTarget", "switchPreview", "replyIme", "anchored", "scrollRestored", "unseen", "threadRows", "timeline", "draftIsolation", "draftRestored", "replyText", "selection", "ime", "input", "composer", "send", "restored", "untitled", "titles", "button", "routing", "replyStored", "replyVersion", "pairingDeviceKat", "pairingDeviceCipher", "pairingDeviceNumbers", "pairingDeviceQr", "pairingDeviceQrInverted", "pairingDeviceQrStride", "pairingDeviceState", "approvalSelectable", "approvalLink", "approvalClipboard", "approvalStatus").contains(counterfactual))
                 throw new IllegalArgumentException("Unknown counterfactual: " + counterfactual);
             testWrappingAndReload();
             testStateMigration();
+            new RecordsTest(getTargetContext(), counterfactual).run();
+            if (counterfactual != null && counterfactual.startsWith("records")) fail("Counterfactual did not fire: " + counterfactual);
+            result.putString("records", "record store checks passed");
             result.putString("result", "private state checks passed");
             new PairingTest(counterfactual, result).run();
             if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
             new ApprovalTest(this, counterfactual).run();
-            if (counterfactual != null && counterfactual.startsWith("subagent")) fail("Counterfactual did not fire: " + counterfactual);
+            if (counterfactual != null && (counterfactual.startsWith("subagent") || counterfactual.startsWith("status") || counterfactual.startsWith("requests") || counterfactual.startsWith("bubble"))) fail("Counterfactual did not fire: " + counterfactual);
             result.putString("subagents", "subagent checks passed");
             if (counterfactual != null && (counterfactual.startsWith("notification") || counterfactual.startsWith("refresh")))
                 fail("Counterfactual did not fire: " + counterfactual);
@@ -55,7 +68,7 @@ public class PrivateStateTest extends Instrumentation {
             finish(android.app.Activity.RESULT_CANCELED, result);
         }
     }
-    private static org.json.JSONObject pairing(String digit) throws Exception {
+    static org.json.JSONObject pairing(String digit) throws Exception {
         String base = "0123456789abcdef0123456789abcdef";
         java.util.function.Function<String, String> id = n -> base.replace("0", digit).replace("1", n);
         return new org.json.JSONObject().put("v", 1).put("role", "app").put("origin", "https://relay.example").put("pair", id.apply("2"))
@@ -70,15 +83,20 @@ public class PrivateStateTest extends Instrumentation {
             @Override public byte[] load() { return stored[0]; }
             @Override public void save(byte[] state) { stored[0] = state; }
         };
-        straps.message.EndpointClient client = new straps.message.EndpointClient(store);
-        client.addPair("Second", pairing("a").toString().getBytes(StandardCharsets.UTF_8), null, true);
-        client.close();
-        straps.message.EndpointClient reloaded = new straps.message.EndpointClient(store);
-        java.util.List<straps.message.PairEntry> entries = reloaded.pairs();
-        reloaded.close();
+        java.util.List<straps.message.PairEntry> entries;
+        try (SqliteRecords records = new SqliteRecords(getTargetContext())) {
+            straps.message.EndpointClient client = new straps.message.EndpointClient(store, records);
+            client.addPair("Second", pairing("a").toString().getBytes(StandardCharsets.UTF_8), null, true);
+            client.close();
+            straps.message.EndpointClient reloaded = new straps.message.EndpointClient(store, records);
+            entries = reloaded.pairs();
+            reloaded.close();
+        } finally {
+            assertTrue("Delete disposable records", SqliteRecords.Companion.delete(getTargetContext()));
+        }
         straps.message.PairEntry legacy = entries.get(0);
         boolean migrated = entries.size() == 2 && legacy.getLabel().equals("Editor") && legacy.getConfirmed() && legacy.getPairing().getPair().equals(pairing("9").getString("pair"))
-                && new org.json.JSONObject(new String(stored[0], StandardCharsets.UTF_8)).getInt("v") == 2;
+                && new org.json.JSONObject(new String(stored[0], StandardCharsets.UTF_8)).getInt("v") == 3;
         if ("pairingDeviceState".equals(counterfactual)) assertFalse("pairingDeviceState", migrated);
         else assertTrue("pairingDeviceState", migrated);
     }

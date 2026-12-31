@@ -28,7 +28,7 @@ import android.widget.LinearLayout.LayoutParams
 import android.widget.ScrollView
 import android.widget.TextView
 import straps.message.ChatEntry
-import straps.message.SessionEntry
+import straps.message.History
 
 
 internal class MessagesView(
@@ -37,17 +37,18 @@ internal class MessagesView(
 ) {
     private data class Draft(var text: String = "", var mid: String? = null, var explicit: Boolean = false, var scroll: Int? = null)
     private val drafts = mutableMapOf<ConversationKey, Draft>()
+    private val answers = mutableMapOf<String, String>()
     private var threads = emptyMap<ConversationKey, Conversation>()
-    private var inbound = emptyMap<Pair<String, String>, ConversationKey>()
-    private var offered: SessionEntry? = null
     private var selected: ConversationKey? = null
-    private var managing = false
+    @Volatile var managing = false
+        private set
     private var paired = false
     private var sheet: Dialog? = null
     private var reviewing: Pair<ConversationKey, String>? = null
-    private var historySize = 0
-    private var roster = emptyList<SessionEntry>()
-    private var rosterTime = 0L
+    private var shown = emptyMap<String, List<Any?>>()
+    private var waiting: History? = null
+    private var unseen = emptyMap<String, String?>()
+    private var subtitle: TextView? = null
     private val paper = Color.parseColor(if (dark) "#141426" else "#F4F3FC")
     private val surface = Color.parseColor(if (dark) "#25253E" else "#FFFFFF")
     private val ink = Color.parseColor(if (dark) "#F6F4FF" else "#211F3D")
@@ -111,6 +112,7 @@ internal class MessagesView(
     private val body = column()
     private val scroll = ScrollView(activity).apply { addView(body); isSaveEnabled = false }
     private var restoreScroll = false
+    private var listScroll: Int? = null
     private val unreadBubbles = mutableMapOf<String, View>()
     private val search = field("Search conversations")
     private val quote = label("", 13, accent).clip().apply {
@@ -121,10 +123,8 @@ internal class MessagesView(
     }
     private val send = action("↑", "send", "Send message") {
         val k = selected ?: return@action
-        val outgoing = Conversations.compose(k.pair, offered, target(), composer.text.toString(), System.currentTimeMillis(), threads[k]?.events?.isNotEmpty() == true)
-        if (outgoing != null) submit(outgoing)
-        else if (SessionEvents.reserved(composer.text.toString())) status.text = "Reserved message prefix"
-        else if (offered != null) status.text = "The session list is more than 2 hours old; refresh before sending"
+        val chat = threads[k] ?: return@action
+        Conversations.compose(k, chat, target(), composer.text.toString())?.let(submit)
     }.apply { background = pressable(indigo, 24); setTextColor(Color.WHITE); gravity = Gravity.CENTER; pad(0, 0) }
     private val dock = column()
     var locked = true
@@ -162,6 +162,18 @@ internal class MessagesView(
             }
         }
         root.viewTreeObserver.addOnPreDrawListener {
+            listScroll?.let { offset ->
+                listScroll = null
+                val list = body.getChildAt(0)
+                fun restore() {
+                    if (selected != null || managing || body.getChildAt(0) !== list) return
+                    scroll.scrollTo(0, offset)
+                    scroll.fling(0)
+                    scroll.computeScroll()
+                }
+                restore()
+                scroll.post(::restore)
+            }
             selected?.let { k ->
                 if (restoreScroll) {
                     scroll.scrollTo(0, drafts[k]?.scroll ?: body.height)
@@ -174,64 +186,104 @@ internal class MessagesView(
         status.setOnClickListener { showSheet(label(status.text.toString()).apply { pad(16, 16) }) }
     }
 
-    private fun live(session: SessionEntry) = Conversations.live(session, System.currentTimeMillis())
-    private fun Conversation.listing(): String? = session?.let { Conversations.listing(it, System.currentTimeMillis()) }
-    private fun Conversation.subtitle() = listOfNotNull(label(), listing()).joinToString(" · ")
+    private fun Conversation.subtitle() = subtitle(System.currentTimeMillis())
+    private fun heading(k: ConversationKey, conversation: Conversation) =
+        (threads[families.parents[k]]?.let { "↳ ${it.title()} · " }.orEmpty()) + conversation.subtitle()
+    private fun unsent(pair: String) = threads.any { (id, c) -> id.pair == pair && c.rows.any { it.pending } }
     private fun target(): ChatEntry? {
         val k = selected ?: return null
         val conversation = threads[k] ?: return null
         val pinned = drafts[k]?.mid ?: return conversation.incoming()
-        return conversation.rows.find { !it.outgoing && it.mid == pinned }
+        return conversation.rows.find { !it.outgoing && it.id == pinned }
     }
     private fun remember() {
         val k = selected ?: return
         val draft = drafts.getOrPut(k) { Draft() }
         if (composer.parent != null) {
             draft.text = composer.text.toString()
-            if (!draft.explicit) draft.mid = if (draft.text.isEmpty()) null else target()?.mid
+            if (!draft.explicit) draft.mid = if (draft.text.isEmpty()) null else target()?.id
         }
         if (!restoreScroll) draft.scroll = scroll.scrollY.takeIf { it + scroll.height < body.height - dp(8) }
     }
     fun sent(outgoing: Outgoing) {
-        if (outgoing.text.startsWith(SessionEvents.ANSWER)) { sheet?.dismiss(); return }
-        val k = outgoing.threadId?.let { Conversations.sessionKey(outgoing.pair, it) } ?: inbound[outgoing.pair to outgoing.replyTo] ?: return
+        if (outgoing.type == "session.answer") { sheet?.dismiss(); answers.remove(outgoing.request); return }
+        val k = if (outgoing.type == "note.reply") threads.keys.find { key -> key.pair == outgoing.pair && threads.getValue(key).rows.any { !it.outgoing && it.id == outgoing.reply } }
+            else outgoing.thread?.let { Conversations.sessionKey(outgoing.pair, it) }
+        k ?: return
         drafts.remove(k)
         if (selected == k) { composer.setText(""); scroll.scrollTo(0, body.height) }
     }
-    fun canPoll() = paired && !managing
     fun openNotification(key: ConversationKey): Boolean {
         if (locked || key !in threads) return false
         open(key)
         return true
     }
-    fun refresh(history: List<ChatEntry>, sessions: List<SessionEntry>) {
-        val now = System.currentTimeMillis()
-        if (historySize != history.size || roster != sessions || sessions.any { Conversations.live(it, rosterTime) != Conversations.live(it, now) }) {
-            update(history, sessions, paired)
+    private fun contents(history: History): Map<String, List<Any?>> {
+        val records = history.records.groupBy { it.pair }
+        val threads = history.threads.groupBy { it.pair }
+        val closed = history.closed.groupBy { it.pair }
+        return (records.keys + threads.keys + closed.keys + history.sessions.keys + history.labels.keys).associateWith { pair ->
+            listOf(records[pair].orEmpty().map { it.id }, records[pair].orEmpty().filter { it.pending }.map { it.id }, threads[pair], history.sessions[pair], history.labels[pair], closed[pair])
         }
     }
-    fun update(history: List<ChatEntry>, sessions: List<SessionEntry>, confirmed: Boolean) {
-        val focus = composer.hasFocus()
-        val cursor = composer.selectionStart
-        historySize = history.size
-        roster = sessions
-        rosterTime = System.currentTimeMillis()
-        remember()
+    private fun keyboardShown(): Boolean {
+        if (!root.hasWindowFocus()) return false
+        if (Build.VERSION.SDK_INT >= 30) return root.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        val frame = android.graphics.Rect().also(root::getWindowVisibleDisplayFrame)
+        return root.rootView.height - frame.bottom > dp(120)
+    }
+    private fun rebuild(draw: () -> Unit) {
+        val field = (root.findFocus() as? EditText)?.takeIf { (it.tag as? String)?.startsWith("answer:") == true }
+        val start = field?.selectionStart ?: 0
+        val end = field?.selectionEnd ?: 0
+        val keyboard = field != null && keyboardShown()
+        val offset = scroll.scrollY.takeIf { selected == null && !managing }
+        draw()
+        if (offset != null && selected == null && !managing) {
+            listScroll = offset
+            scroll.scrollTo(0, offset)
+        }
+        val restored = field?.let { root.findViewWithTag<EditText>(it.tag) } ?: return
+        restored.requestFocus()
+        restored.setSelection(start.coerceIn(0, restored.length()), end.coerceIn(0, restored.length()))
+        if (keyboard) restored.post { activity.getSystemService(InputMethodManager::class.java)?.showSoftInput(restored, 0) }
+    }
+    private fun unseen(history: History) = history.machineAge.mapValues { Conversations.unseen(it.value) }
+    fun refresh(history: History) {
+        if (managing) { waiting = history; return }
+        val next = contents(history)
+        val k = selected
+        if (next != shown && (k == null || next[k.pair] != shown[k.pair])) return update(history, paired)
+        if (next == shown && unseen(history) == unseen) return
+        adopt(history, paired)
+        if (k == null) rebuild(::list) else threads[k]?.let { subtitle?.text = heading(k, it) }
+    }
+    private fun adopt(history: History, confirmed: Boolean) {
+        waiting = null
+        shown = contents(history)
+        unseen = unseen(history)
         paired = confirmed
-        inbound = Conversations.inbound(history)
-        threads = Conversations.group(history, sessions, inbound)
+        threads = Conversations.group(history)
         families = Families(threads)
         drafts.keys.retainAll(threads.keys)
+        answers.keys.retainAll(threads.values.flatMap { it.requests() }.mapNotNull { it.request() }.toSet())
         if (selected !in threads) selected = null
-        reviewing?.let { (k, mid) -> if (threads[k]?.prompt(mid) == null) sheet?.dismiss() }
-        render()
+        reviewing?.let { (k, id) -> if (threads[k]?.prompt(id) == null) sheet?.dismiss() }
+    }
+    fun update(history: History, confirmed: Boolean) {
+        val focus = composer.hasFocus()
+        val start = composer.selectionStart
+        val end = composer.selectionEnd
+        remember()
+        adopt(history, confirmed)
+        rebuild(::render)
         if (focus && composer.parent != null) {
             composer.requestFocus()
-            composer.setSelection(cursor.coerceIn(0, composer.length()))
+            composer.setSelection(start.coerceIn(0, composer.length()), end.coerceIn(0, composer.length()))
         }
     }
     fun clear() {
-        locked = true; sheet?.dismiss(); drafts.clear(); parsed.clear(); unreadBubbles.clear(); threads = emptyMap(); selected = null
+        locked = true; sheet?.dismiss(); drafts.clear(); answers.clear(); parsed.clear(); unreadBubbles.clear(); threads = emptyMap(); selected = null; waiting = null
         drawer.removeAllViews(); expanded = null; families = Families(threads)
         composer.setText(""); body.removeAllViews(); dock.removeAllViews(); header.removeAllViews(); search.visibility = View.GONE
     }
@@ -245,11 +297,13 @@ internal class MessagesView(
         remember(); sheet?.dismiss()
         activity.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(root.windowToken, 0)
         expanded = null
-        root.requestFocus(); selected = k; managing = machines; render()
+        root.requestFocus(); selected = k; managing = machines
+        if (!machines) waiting?.let { adopt(it, paired) }
+        render()
     }
     private fun render() {
         unreadBubbles.clear()
-        offered = null
+        subtitle = null
         restoreScroll = selected != null
         (composer.parent as? LinearLayout)?.removeAllViews()
         header.removeAllViews(); body.removeAllViews(); dock.removeAllViews(); scroll.scrollTo(0, 0)
@@ -263,8 +317,7 @@ internal class MessagesView(
         if (conversation != null) {
             val title = column().apply {
                 addView(label(conversation.title() + "  ▾", 18, ink, true).clip())
-                val parent = threads[families.parents[k]]?.title() ?: conversation.subagent?.title
-                addView(label(parent?.let { "↳ $it · ${conversation.label()}" } ?: conversation.subtitle(), 13, muted).clip())
+                addView(label(heading(k!!, conversation), 13, muted).clip().also { subtitle = it })
                 minimumHeight = dp(56); gravity = Gravity.CENTER_VERTICAL; tag = "switch"
                 setOnClickListener { if (!locked) switcher() }
             }
@@ -286,15 +339,17 @@ internal class MessagesView(
     }
     private fun list() {
         body.removeAllViews()
+        requestBlock(families.roots().flatMap { families.requests(it) })?.let(body::addView)
+        val blocks = body.childCount
         val query = search.text.toString().trim()
         for (k in families.roots()) {
             if ((listOf(k) + families.descendants(k)).any { id ->
                 val chat = threads.getValue(id)
-                chat.title().contains(query, true) || chat.label().contains(query, true) ||
+                chat.title().contains(query, true) || chat.label.contains(query, true) ||
                     chat.rows.any { chat.preview(it).contains(query, true) }
             }) body.addView(summary(k, threads.getValue(k)))
         }
-        if (body.childCount == 0) {
+        if (body.childCount == blocks) {
             val prompt = when {
                 threads.isNotEmpty() -> "No matching conversations"
                 paired -> "Waiting for messages. Tap refresh to check now."
@@ -309,14 +364,67 @@ internal class MessagesView(
             if (!paired) body.addView(action("Manage machines", "setup") { open(null, true) })
         }
     }
-    private fun requests(k: ConversationKey) = threads.getValue(k).let { chat -> chat.rows.count { chat.prompt(it.mid) != null } }
+    private fun requests(k: ConversationKey) = threads.getValue(k).requests().size
+
+    private fun limited(content: View, share: Int) = object : ScrollView(activity) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val limit = (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / share
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
+        }
+    }.apply { addView(content) }
+
+    private fun controls(content: LinearLayout, k: ConversationKey, row: ChatEntry) {
+        val request = row.request() ?: return
+        val enabled = !unsent(k.pair)
+        fun answer(index: Int? = null, text: String? = null) {
+            val outgoing = threads[k]?.answer(row, index, text)
+            if (outgoing == null || (outgoing.text?.toByteArray()?.size ?: 0) > 8192) {
+                content.addView(label("Enter a nonblank answer that fits in an 8192-byte message."))
+            } else submit(outgoing)
+        }
+        fun Button.gated() = apply { isEnabled = enabled; alpha = if (enabled) 1f else 0.55f }
+        row.choices().forEachIndexed { i, choice -> content.addView(action("${i + 1}. $choice", "choice:${i + 1}") { answer(i + 1) }.gated()) }
+        if (row.free()) {
+            val input = field("Answer…").apply {
+                tag = "answer:$request"
+                inputType = inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                setText(answers[request].orEmpty())
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) { answers[request] = s.toString() }
+                })
+            }
+            content.addView(input)
+            content.addView(action("Send answer", "answer") { answer(text = input.text.toString()) }.gated())
+        }
+    }
+
+    private fun requestBlock(open: List<Pair<ConversationKey, ChatEntry>>): View? {
+        if (open.isEmpty()) return null
+        return column().apply {
+            tag = "requests"
+            addView(label("Requests", 15, ink, true).apply { pad(4, 6) })
+            for ((k, row) in open) addView(column().apply {
+                val chat = threads.getValue(k)
+                tag = "request:${row.id}"; background = shape(if (chat.kind(row) == "question") mint else lavender); pad(14, 10)
+                addView(label("${chat.title()} · ${chat.label}", 13, accent, true).clip())
+                addView(label(requireNotNull(chat.heading(row)), 14, ink, true))
+                addView(label(chat.display(row), 15).apply {
+                    maxLines = 8; ellipsize = TextUtils.TruncateAt.END; minimumHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+                    setOnClickListener { if (!locked) review(k, row) }
+                })
+                controls(this, k, row)
+            }, LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+    }
 
     private fun subagents(k: ConversationKey) {
         drawer.removeAllViews()
         val children = families.descendants(k)
         if (children.isEmpty()) return
-        val now = System.currentTimeMillis()
-        val working = children.count { families.status(it, now) == "working" }
+        requestBlock(families.requests(k))?.let { drawer.addView(limited(it, 3)) }
+        val working = children.count { threads.getValue(it).state == "working" }
         val openCount = children.sumOf { requests(it) }
         val count = if (children.size == 1) "1 subagent" else "${children.size} subagents"
         val detail = if (openCount == 0) "" else " · $openCount open"
@@ -333,7 +441,7 @@ internal class MessagesView(
             val prefix = if (parent == k) "" else "↳ ${threads[parent]?.title()} · "
             val unread = chat.rows.count { it.unread }
             val pending = requests(id)
-            val details = listOfNotNull(families.status(id, now), "$pending open".takeIf { pending > 0 }, "$unread unread".takeIf { unread > 0 })
+            val details = listOfNotNull(chat.status(), "$pending open".takeIf { pending > 0 }, "$unread unread".takeIf { unread > 0 })
             items.addView(column().apply {
                 tag = "child:${id.id}"; background = pressable(surface); pad(14, 8); minimumHeight = dp(48)
                 addView(label(prefix + chat.title(), 15, ink, true).clip())
@@ -341,22 +449,17 @@ internal class MessagesView(
                 setOnClickListener { if (!locked) open(id) }
             })
         }
-        drawer.addView(object : ScrollView(activity) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val limit = (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / 4
-                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
-            }
-        }.apply { addView(items) })
+        drawer.addView(limited(items, 4))
     }
     private fun summary(k: ConversationKey, conversation: Conversation) = row().apply {
         val latest = conversation.rows.lastOrNull(); val draft = drafts[k]?.text.orEmpty()
         val preview = when {
             draft.isNotEmpty() -> "Draft: $draft"
-            latest == null -> conversation.listing().orEmpty()
+            latest == null -> ""
             latest.pending -> "Pending · ${conversation.display(latest)}"
             else -> conversation.preview(latest)
         }
-        tag = "thread:${conversation.incoming()?.mid ?: latest?.mid ?: k.id}"; pad(12, 14)
+        tag = "thread:${conversation.incoming()?.id ?: latest?.id ?: k.id}"; pad(12, 14)
         layoutParams = LayoutParams(-1, -2).apply { topMargin = dp(8) }
         background = pressable(surface)
         val name = conversation.title()
@@ -407,34 +510,20 @@ internal class MessagesView(
         if (visible.isEmpty()) return
         unreadBubbles.keys.removeAll(visible)
         val conversation = threads.getValue(k)
-        threads = threads + (k to conversation.copy(rows = conversation.rows.map { if (it.unread && it.mid in visible) it.copy(unread = false) else it }))
-        read(k.pair, visible.flatMap { conversation.sources[it] ?: setOf(it) }.toSet())
+        threads = threads + (k to conversation.copy(rows = conversation.rows.map { if (it.unread && it.id in visible) it.copy(unread = false) else it }))
+        read(k.pair, visible.toSet())
     }
     private fun review(k: ConversationKey, entry: ChatEntry) {
         val conversation = threads[k] ?: return
-        val prompt = conversation.prompt(entry.mid) ?: return
+        if (!conversation.open(entry)) return
         val content = column().apply {
             pad(16, 16)
-            addView(label("${conversation.label()} · ${conversation.title()}", 16, accent, true))
+            addView(label("${conversation.label} · ${conversation.title()}", 16, accent, true))
             addView(label(requireNotNull(conversation.heading(entry)), 20, ink, true).apply { pad(0, 10) })
             addView(label(conversation.display(entry), 16).apply { setTextIsSelectable(true) })
         }
-        fun answer(index: Int? = null, text: String? = null) {
-            if (selected != k || threads[k]?.prompt(entry.mid) != prompt) return
-            val outgoing = prompt.answer(entry, index, text)
-            if (outgoing == null || outgoing.text.toByteArray().size > 8192) {
-                content.addView(label("Enter a nonblank answer that fits in an 8192-byte message."))
-            } else submit(outgoing)
-        }
-        prompt.choices.forEachIndexed { i, choice ->
-            content.addView(action("${i + 1}. $choice", "choice:${i + 1}") { answer(i + 1) })
-        }
-        if (prompt.free) {
-            val input = field("Answer…").apply { inputType = inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
-            content.addView(input)
-            content.addView(action("Send answer", "answer") { answer(text = input.text.toString()) })
-        }
-        reviewing = k to entry.mid
+        controls(content, k, entry)
+        reviewing = k to entry.id
         showSheet(content)
         sheet?.setOnDismissListener { reviewing = null }
     }
@@ -442,13 +531,14 @@ internal class MessagesView(
         subagents(k)
         val entries = conversation.rows
         parsed.keys.retainAll(entries.map { conversation.display(it) }.toSet())
-        val originals = entries.filterNot { it.outgoing }.associateBy { it.mid }
+        val originals = entries.filterNot { it.outgoing }.associateBy { it.id }
         for (entry in entries) {
             val out = entry.outgoing
             val mine = conversation.mine(entry)
             val kind = conversation.kind(entry)
             val heading = conversation.heading(entry)
             val bubble = column().apply {
+                tag = "bubble:${entry.id}"
                 background = bubbleShape(when {
                     mine -> indigo
                     kind == "question" -> mint
@@ -456,7 +546,7 @@ internal class MessagesView(
                     else -> surface
                 }, mine)
                 pad(15, 11)
-                if (out) originals[entry.message.replyTo]?.let {
+                if (out) originals[entry.body.path("reply").textValue()]?.let {
                     addView(label("↪ ${conversation.preview(it)}", 13, Color.rgb(226, 222, 255)).clip())
                 }
                 if (heading != null) {
@@ -476,11 +566,11 @@ internal class MessagesView(
                     setTextIsSelectable(true); setLineSpacing(0f, 1.08f)
                     if (heading != null) setPadding(0, dp(5), 0, 0)
                     if (mine) contentDescription = "You: $text"
-                })
-                if (!out && conversation.prompt(entry.mid) != null) {
-                    addView(action("Review and answer", "review:${entry.mid}") { review(k, entry) }.apply {
+                }, LayoutParams(-2, -2))
+                if (!out && conversation.open(entry)) {
+                    addView(action("Review and answer", "review:${entry.id}") { review(k, entry) }.apply {
                         background = pressable(indigo, 24); setTextColor(Color.WHITE)
-                        isEnabled = threads.none { (id, c) -> id.pair == k.pair && c.rows.any { it.pending } }
+                        isEnabled = !unsent(k.pair)
                         alpha = if (isEnabled) 1f else 0.55f
                         layoutParams = LayoutParams(-1, -2).apply { topMargin = dp(10) }
                     })
@@ -491,34 +581,31 @@ internal class MessagesView(
                 setPaddingRelative(if (mine) dp(38) else 0, dp(8), if (mine) 0 else dp(38), 0)
                 addView(bubble, LayoutParams(-2, -2))
                 if (out) addView(label(if (entry.pending) "Pending" else "Submitted", 12, muted).apply { pad(4, 4) }, -2, -2)
-                else if (conversation.subagent == null) addView(action("Reply", "reply:${entry.mid}") {
-                    drafts.getOrPut(k) { Draft() }.apply { mid = entry.mid; explicit = true }
+                else if (conversation.composer) addView(action("Reply", "reply:${entry.id}") {
+                    drafts.getOrPut(k) { Draft() }.apply { mid = entry.id; explicit = true }
                     showQuote(); composer.requestFocus()
                     composer.post {
                         if (composer.hasFocus()) activity.getSystemService(InputMethodManager::class.java)?.showSoftInput(composer, 0)
                     }
                 }, -2, -2)
             }
-            if (entry.unread) unreadBubbles[entry.mid] = bubble
+            if (entry.unread) unreadBubbles[entry.id] = bubble
             body.addView(line)
         }
         val draft = drafts.getOrPut(k) { Draft() }
-        if (conversation.subagent != null) {
+        if (!conversation.composer) {
             if (draft.text.isNotEmpty()) {
                 body.addView(label("Unsent draft · Select text to copy", 13, muted).apply { pad(12, 8) })
                 body.addView(label(draft.text, 16).apply { pad(12, 8); setTextIsSelectable(true) })
             }
             return
         }
-        offered = conversation.session?.takeIf(::live)
-        if (conversation.incoming() != null || offered != null) {
-            composer.setText(draft.text); composer.setSelection(draft.text.length); showQuote()
-            dock.addView(quote, LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
-            dock.addView(row().apply {
-                addView(composer, weight().apply { marginEnd = dp(8) }); addView(send, dp(48), dp(48))
-            })
-            send.isEnabled = threads.none { (id, c) -> id.pair == k.pair && c.rows.any { it.pending } }
-        }
+        composer.setText(draft.text); composer.setSelection(draft.text.length); showQuote()
+        dock.addView(quote, LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        dock.addView(row().apply {
+            addView(composer, weight().apply { marginEnd = dp(8) }); addView(send, dp(48), dp(48))
+        })
+        send.isEnabled = !unsent(k.pair)
     }
     private fun showQuote() {
         quote.visibility = if (target() == null) View.GONE else View.VISIBLE

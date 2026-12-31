@@ -24,14 +24,12 @@ import straps.message.AppSecrets
 import straps.message.EndpointClient
 import straps.message.EndpointStore
 import straps.message.HttpSlots
-import straps.message.ChatEntry
-import straps.message.Message
 import straps.message.PairEntry
 import straps.message.PairingProtocol
 import straps.message.PairingSession
 import straps.message.RelayException
-import straps.message.SessionEntry
 import straps.message.SessionState
+import straps.message.Snapshot
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 
@@ -43,7 +41,12 @@ class MainActivity : Activity() {
         private const val NO_BROWSER = "Check value copied, but no browser is available to open the relay approval page."
         private val worker = Executors.newSingleThreadExecutor()
         private val pairingWorker = Executors.newSingleThreadExecutor()
-        private var client: EndpointClient? = null
+        @Volatile private var client: EndpointClient? = null
+        private var records: SqliteRecords? = null
+        @Volatile private var application: Context? = null
+        private val failures = java.util.concurrent.ConcurrentHashMap<String, Exception>()
+        private val polledPairs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        private val poller = Poller(::polled, ::held, ::turn, ::failed)
         @Volatile private var restartRequired = false
         private var pendingUri: Uri? = null
         private var pendingBytes: ByteArray? = null
@@ -54,35 +57,97 @@ class MainActivity : Activity() {
 
         private fun endpoint(context: Context): EndpointClient {
             client?.let { return it }
-            val storage = WrappedState(context.applicationContext)
+            val app = context.applicationContext
+            val storage = WrappedState(app)
+            val rows = records ?: SqliteRecords(app).also { records = it }
             return EndpointClient(object : EndpointStore {
                 override fun load(): ByteArray? = storage.load()
                 override fun save(state: ByteArray) = storage.save(state)
-            }).also { endpoint ->
+            }, rows).also { endpoint ->
                 require(endpoint.pairs().all { it.pairing.role == "app" })
+                application = app
                 client = endpoint
             }
         }
 
-        private fun receive(context: Context, active: () -> Boolean) = InboxRefresh.drain(endpoint(context), active) { key, title ->
-            if (visible.get() == null) runCatching { InboxAlerts.post(context, key, title) }
-        }.also { results ->
-            if (results.any { it.entry != null || it.error != null }) runCatching { InboxAlerts.clearRead(context, endpoint(context).history()) }
+        private fun confirmed(endpoint: EndpointClient) = endpoint.pairs().filter { it.confirmed }.map { it.pairing.pair }.toSet()
+
+        private fun pairing(): Boolean {
+            val state = sessionState
+            return session != null && state !is SessionState.Failed && state !is SessionState.Paired
+        }
+
+        private fun polled(): Set<String> {
+            val endpoint = client
+            if (endpoint == null || restartRequired || (visible.get() == null && !LiveRefresh.running)) return emptySet()
+            return runCatching { confirmed(endpoint) }.getOrDefault(emptySet())
+        }
+
+        private fun held(): Boolean {
+            val activity = visible.get()
+            return restartRequired || if (activity == null) pairing() else session != null || activity.confirming || activity.messages.managing
+        }
+
+        private fun storageLost(endpoint: EndpointClient) {
+            if (client !== endpoint || runCatching { endpoint.pairs() }.isSuccess) return
+            restartRequired = true
+            visible.get()?.let { activity -> activity.runOnUiThread { if (!activity.isDestroyed) activity.showRestartRequired() } }
+        }
+
+        private fun turn(pair: String): Boolean {
+            val endpoint = client ?: return false
+            val app = application ?: return false
+            try {
+                val refreshed = InboxRefresh.turn(endpoint, pair, 8, polledPairs) { key, title -> if (visible.get() == null) runCatching { InboxAlerts.post(app, key, title) } }
+                val turn = refreshed.turn
+                val activity = visible.get()
+                if (turn.changed && activity != null) activity.update("", automatic = true, taken = refreshed.snapshot)
+                if (turn.changed && activity == null) refreshed.snapshot?.let { runCatching { InboxAlerts.clearRead(app, it.history) } }
+                if (turn.dropped > 0) activity?.dropped(pair, turn.dropped)
+                turn.error?.let { throw it }
+                return turn.fresh.isNotEmpty()
+            } catch (error: Exception) {
+                storageLost(endpoint)
+                throw error
+            }
+        }
+
+        private fun reason(error: Exception) = (error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" } ?: error.javaClass.simpleName
+
+        private fun failed(pair: String, error: Exception?) {
+            val before = if (error == null) failures.remove(pair) else failures.put(pair, error)
+            if (before?.let(::reason) != error?.let(::reason)) visible.get()?.reportFailures()
+        }
+
+        internal fun pollRoutes() = worker.execute { poller.sync() }
+
+        internal fun live(context: Context) {
+            val app = context.applicationContext
+            worker.execute {
+                runCatching { endpoint(app) }
+                poller.sync()
+            }
         }
 
         internal fun background(context: Context, active: () -> Boolean, done: () -> Unit) {
             val app = context.applicationContext
-            fun eligible(): Boolean {
-                val state = sessionState
-                return active() && !restartRequired && visible.get() == null &&
-                    (session == null || state is SessionState.Failed || state is SessionState.Paired)
-            }
+            fun eligible() = active() && !restartRequired && visible.get() == null && !pairing()
             worker.execute {
                 try {
-                    if (eligible()) receive(app, ::eligible)
+                    if (eligible()) {
+                        val endpoint = endpoint(app)
+                        for (pair in confirmed(endpoint)) {
+                            var turns = 0
+                            while (eligible() && turns++ < 8) {
+                                val turn = runCatching { InboxRefresh.turn(endpoint, pair, null, polledPairs) { key, title -> runCatching { InboxAlerts.post(app, key, title) } }.turn }.getOrNull()
+                                if (turn == null || !turn.more || turn.error != null) break
+                            }
+                        }
+                        runCatching { InboxAlerts.clearRead(app, endpoint.history()) }
+                    }
                 } catch (_: Exception) {
-                    if (client != null && runCatching { client!!.pairs() }.isFailure) restartRequired = true
                 } finally {
+                    client?.let { if (runCatching { it.pairs() }.isFailure) restartRequired = true }
                     Handler(Looper.getMainLooper()).post { done() }
                 }
             }
@@ -103,28 +168,12 @@ class MainActivity : Activity() {
     private var busy = true
     private var ready = false
     @Volatile private var foreground = false
+    @Volatile private var confirming = false
     private var confirmation: AlertDialog? = null
+        set(value) { field = value; confirming = value != null }
     private var sessionDialog: AlertDialog? = null
     private var shownState: SessionState? = null
-    private var polling = false
-    private val poll = object : Runnable {
-        override fun run() {
-            if (!foreground || isDestroyed || restartRequired) return
-            status.postDelayed(this, 5000)
-            if (!ready || busy || polling || session != null || confirmation != null || !messages.canPoll()) return
-            polling = true
-            worker.execute {
-                try {
-                    val report = receiveAll()
-                    update(report, automatic = true)
-                } catch (failure: Exception) {
-                    update("Refresh failed (${failure.javaClass.simpleName})", automatic = true)
-                } finally {
-                    runOnUiThread { polling = false }
-                }
-            }
-        }
-    }
+    private val newest = Newest()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
@@ -132,7 +181,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        messages = MessagesView(this, dark, { perform { receiveAll() } }, { perform { retryAll() } }, ::submit, ::readMessages)
+        messages = MessagesView(this, dark, ::refreshInbox, { perform { retryAll() } }, ::submit, ::readMessages)
         status = messages.status
         status.text = "Opening private state"
         inbox = messages.pairs
@@ -200,7 +249,7 @@ class MainActivity : Activity() {
         consumeImport()
         consumeCode()
         renderSession()
-        status.postDelayed(poll, 1000)
+        pollRoutes()
     }
     override fun onResume() {
         super.onResume()
@@ -208,13 +257,13 @@ class MainActivity : Activity() {
         if (restartRequired) showRestartRequired()
     }
     override fun onStop() {
-        status.removeCallbacks(poll)
         messages.stop()
         foreground = false
         if (visible.get() === this) {
             visible = java.lang.ref.WeakReference(null)
             LiveRefresh.onChange = null
         }
+        pollRoutes()
         confirmation?.dismiss()
         confirmation = null
         sessionDialog?.dismiss()
@@ -227,10 +276,10 @@ class MainActivity : Activity() {
         if (!messages.back()) super.onBackPressed()
     }
 
-    private fun readMessages(pair: String, mids: Set<String>) {
+    private fun readMessages(pair: String, ids: Set<String>) {
         worker.execute {
             try {
-                client!!.markRead(pair, mids)
+                client!!.markRead(pair, ids)
                 runCatching { InboxAlerts.clearRead(applicationContext, client!!.history()) }
             }
             catch (_: Exception) { restartRequired = true; runOnUiThread { if (!isDestroyed) showRestartRequired() } }
@@ -239,43 +288,51 @@ class MainActivity : Activity() {
 
     private fun submit(outgoing: Outgoing) {
         val text = outgoing.text
-        if (text.isBlank() || text.toByteArray().size > 8192 || '\u0000' in text) {
+        if (text != null && (text.isBlank() || text.toByteArray().size > 8192 || '\u0000' in text)) {
             status.text = "Enter a message of 1–8192 bytes without NUL"
             return
         }
         perform {
             val endpoint = client!!
-            val history = endpoint.history()
-            val before = history.size
-            if (outgoing.threadId != null && text.startsWith(SessionEvents.ANSWER)) {
-                val key = Conversations.sessionKey(outgoing.pair, outgoing.threadId)
-                val thread = Conversations.group(history, endpoint.sessions())[key] ?: return@perform "Request unavailable"
-                if (outgoing.replyTo == null || thread.events.keys.none { thread.prompt(it)?.request == outgoing.replyTo }) {
-                    return@perform "Request closed"
-                }
+            if (outgoing.type == "session.answer") {
+                val thread = Conversations.group(endpoint.history())[Conversations.sessionKey(outgoing.pair, outgoing.thread!!)] ?: return@perform "Request unavailable"
+                if (thread.requests().none { it.request() == outgoing.request }) return@perform "Request closed"
             }
+            var saved = false
             try {
-                endpoint.send(outgoing.pair, Message(text, outgoing.replyTo, threadId = outgoing.threadId))
-                if (outgoing.threadId == null) "Reply submitted" else "Message submitted"
+                endpoint.send(outgoing.pair, outgoing.type, outgoing.thread, outgoing.body())
+                saved = true
+                if (outgoing.type == "note.reply") "Reply submitted" else "Message submitted"
             } finally {
-                if (endpoint.history().drop(before).any {
-                        it.outgoing && it.pair == outgoing.pair && it.message.replyTo == outgoing.replyTo && it.message.threadId == outgoing.threadId
-                    }) {
-                    runOnUiThread { messages.sent(outgoing) }
-                }
+                if (saved || runCatching { endpoint.pending(outgoing.pair) }.getOrNull() != null) runOnUiThread { messages.sent(outgoing) }
             }
         }
     }
 
-    private fun receiveAll(): String {
-        val results = receive(applicationContext) { foreground && !restartRequired && !isDestroyed }
-        fun reason(error: Exception) = (error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" } ?: error.javaClass.simpleName
-        val failures = results.filter { it.error != null }.map { "${it.label}: ${reason(it.error!!)}" }
-        val labels = client!!.pairs().associate { it.pairing.pair to it.label }
-        val slots = client!!.rosterErrors().map { (pair, error) -> "${labels[pair] ?: pair} session list: ${reason(error)}" }
-        if (failures.isNotEmpty() || slots.isNotEmpty()) return (failures + slots).joinToString("\n")
-        return if (results.filter { it.entry != null }.groupingBy { it.pair }.eachCount().values.any { it >= 20 })
-            "Refresh again to check for more messages" else "Refresh finished"
+    private fun failureLines() = failures.map { (pair, error) -> "${knownPairs.find { it.pairing.pair == pair }?.label ?: pair}: ${reason(error)}" }.sorted()
+
+    private fun refreshInbox() {
+        if (busy || !ready || !foreground || restartRequired) return
+        if (session != null) { status.text = "Finish or cancel the pairing first"; return }
+        pollRoutes()
+        poller.wake()
+        reported = failureLines().ifEmpty { listOf("Waiting for messages") }.joinToString("\n")
+        status.text = reported
+    }
+
+    private var reported: String? = null
+
+    private fun reportFailures() = runOnUiThread {
+        val shown = status.text.toString()
+        val lines = failureLines()
+        if (isDestroyed || busy || session != null || restartRequired || messages.managing || shown != (reported ?: "") || lines.isEmpty() && reported == null) return@runOnUiThread
+        reported = lines.joinToString("\n").ifEmpty { "Refresh finished" }
+        status.text = reported
+    }
+
+    private fun dropped(pair: String, count: Int) = runOnUiThread {
+        val label = knownPairs.find { it.pairing.pair == pair }?.label ?: pair
+        if (!isDestroyed && !busy && session == null && !restartRequired) status.text = "$label: dropped $count envelopes that the app could not read"
     }
 
     private fun retryAll(): String {
@@ -320,17 +377,16 @@ class MainActivity : Activity() {
         target = null
     }
 
-    private fun update(message: String, automatic: Boolean = false, historyOnly: Boolean = false) {
+    private fun update(message: String, automatic: Boolean = false, historyOnly: Boolean = false, taken: Snapshot? = null) {
         val endpoint = client
-        val snapshot: Triple<List<PairEntry>, List<ChatEntry>, List<SessionEntry>>? = if (restartRequired || endpoint == null) null else try {
-            val pairs = endpoint.pairs()
-            require(pairs.all { it.pairing.role == "app" })
-            Triple(pairs, endpoint.history(), endpoint.sessions())
+        val read = if (restartRequired || endpoint == null) null else try {
+            (taken ?: endpoint.snapshot()).also { found -> require(found.pairs.all { it.pairing.role == "app" }) }
         } catch (_: Exception) {
             restartRequired = true
             null
         }
         runOnUiThread {
+            val snapshot = read?.let(newest::offer)
             if (isDestroyed) return@runOnUiThread
             if (restartRequired) {
                 showRestartRequired()
@@ -338,22 +394,19 @@ class MainActivity : Activity() {
             }
             if (historyOnly) {
                 if (!busy && foreground && snapshot != null) {
-                    messages.update(snapshot.second, snapshot.third, snapshot.first.any { it.confirmed })
+                    messages.update(snapshot.history, snapshot.pairs.any { it.confirmed })
                     openTarget()
                 }
                 return@runOnUiThread
             }
             if (automatic) {
-                if (!busy && session == null && messages.canPoll() && snapshot != null) {
-                    messages.refresh(snapshot.second, snapshot.third)
-                    if (message != "Refresh finished") status.text = message
-                }
+                if (!busy && foreground && session == null && snapshot != null) messages.refresh(snapshot.history)
                 return@runOnUiThread
             }
             ready = snapshot != null
             busy = false
             if (session == null) status.text = message
-            val pairs = snapshot?.first.orEmpty()
+            val pairs = snapshot?.pairs.orEmpty()
             val confirmed = pairs.any { it.confirmed }
             knownPairs = pairs
             if (ready) {
@@ -368,7 +421,8 @@ class MainActivity : Activity() {
             inbox.removeAllViews()
             pairs.filter { it.confirmed }.forEach { pair -> pairHeader(pair) }
             messages.locked = !ready
-            messages.update(snapshot?.second.orEmpty(), snapshot?.third.orEmpty(), confirmed)
+            if (snapshot == null) messages.clear() else messages.update(snapshot.history, confirmed)
+            pollRoutes()
             openTarget()
         }
     }
@@ -482,6 +536,7 @@ class MainActivity : Activity() {
         val exchange = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val created = PairingSession(endpoint, HttpSlots(origin), origin, code, AppSecrets(exchange)) { state ->
             sessionState = state
+            poller.confirmed(state)
             if (state is SessionState.Paired) runOnUiThread {
                 if (preferences.getBoolean("periodic", true)) RefreshSchedule.set(applicationContext, true)
             }

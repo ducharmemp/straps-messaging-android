@@ -1,28 +1,39 @@
 package straps.message.android
 
 import straps.message.EndpointClient
-import straps.message.ReceiveResult
+import straps.message.Snapshot
+import straps.message.Turn
+
+internal class Refreshed(val turn: Turn, val snapshot: Snapshot?)
+
+internal class Newest {
+    private var held: Snapshot? = null
+
+    fun offer(next: Snapshot): Snapshot = (held?.takeIf { it.order > next.order } ?: next).also { held = it }
+}
 
 internal object InboxRefresh {
-    private fun conversations(client: EndpointClient) = Conversations.group(client.history(), emptyList())
+    fun keepAlert(chat: Conversation) = chat.rows.any { !it.outgoing && it.unread && (chat.parent == null || chat.open(it)) }
 
-    fun keepAlert(chat: Conversation) = chat.rows.any { !it.outgoing && it.unread && (chat.subagent == null || chat.prompt(it.mid) != null) }
-    fun drain(client: EndpointClient, active: () -> Boolean, notify: (ConversationKey, String) -> Unit): List<ReceiveResult> {
-        require(client.pairs().all { it.pairing.role == "app" })
-        val seen = conversations(client).mapValues { (_, chat) -> chat.rows.filterNot { it.outgoing }.map { it.mid }.toSet() }
-        val results = client.drain(20, active)
-        for ((key, chat) in conversations(client)) {
-            val previous = seen[key].orEmpty()
-            val fresh = chat.rows.filter { !it.outgoing && it.unread && it.mid !in previous }
-            if (fresh.isEmpty()) continue
-            val child = chat.subagent != null
-            val title = when (fresh.asReversed().firstNotNullOfOrNull { chat.prompt(it.mid) }?.kind) {
+    fun turn(client: EndpointClient, pair: String, wait: Int?, polled: MutableSet<String>, notify: (ConversationKey, String) -> Unit): Refreshed {
+        val turn = client.poll(pair, wait)
+        val first = polled.add(pair)
+        if (!turn.changed && !first) return Refreshed(turn, null)
+        val snapshot = client.snapshot()
+        val chats = Conversations.group(snapshot.history).filterKeys { it.pair == pair }
+        val requests = chats.values.flatMap { it.requests() }
+        val opened = client.alertOnce(pair, requests.map { it.id }.toSet())
+        for ((key, chat) in chats) {
+            val alerting = chat.rows.filter { !it.outgoing && (it.id in opened || it.unread && it.id in turn.fresh && it.type != "session.prompt") }
+            if (alerting.isEmpty()) continue
+            val child = chat.parent != null
+            val title = when (alerting.lastOrNull(chat::open)?.let(chat::kind)) {
                 "permission" -> if (child) "Subagent permission request" else "Permission request"
                 "question" -> if (child) "Subagent question" else "Question"
                 else -> if (child) continue else "New message"
             }
             notify(key, title)
         }
-        return results
+        return Refreshed(turn, if (requests.any { it.id in opened && !it.unread }) client.snapshot() else snapshot)
     }
 }

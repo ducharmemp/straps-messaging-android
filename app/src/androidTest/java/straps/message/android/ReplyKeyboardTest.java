@@ -54,29 +54,34 @@ final class ReplyKeyboardTest {
     private static byte[] state() throws Exception {
         JSONObject pairing = new JSONObject().put("v", 1).put("role", "app").put("origin", "https://127.0.0.1:1")
                 .put("pair", FIRST_MID).put("send", credentials("1", "3")).put("receive", credentials("2", "4"));
-        JSONArray entries = new JSONArray(), history = new JSONArray();
-        for (int i = 0; i <= LATEST; i++) {
-            JSONObject message = new JSONObject().put("text", body(i));
-            if (i != 2) message.put("from", TITLE);
-            if (i >= 3) message.put("thread_id", mid(i == OTHER ? 101 : 100));
-            history.put(new JSONObject().put("pair", FIRST_MID).put("mid", mid(i)).put("unread", i == 3 || i == LATEST));
-            entries.put(new JSONObject().put("mid", mid(i)).put("message", message));
+        JSONObject pair = new JSONObject().put("label", "Editor").put("confirmed", true).put("routes", JSONObject.NULL).put("reserved", 0).put("pairing", pairing);
+        return new JSONObject().put("v", 3).put("pairs", new JSONArray().put(pair)).toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void records(android.content.Context context) throws Exception {
+        try (SqliteRecords records = new SqliteRecords(context)) {
+            records.open(true);
+            for (int i = 0; i <= LATEST; i++) {
+                JSONObject body = new JSONObject().put("text", body(i));
+                if (i < 2) body.put("title", TITLE);
+                if (i >= 3) body.put("role", "assistant");
+                String thread = i < 3 ? null : mid(i == OTHER ? 101 : 100);
+                records.insert(TestRecords.stored(FIRST_MID, mid(i), thread, i < 3 ? "note" : "session.message", System.currentTimeMillis(), body, i == 3 || i == LATEST));
+            }
+            for (int thread : new int[]{100, 101}) records.putThread(new straps.message.StoredThread(FIRST_MID, mid(thread), TITLE, null, null));
         }
-        JSONObject pair = new JSONObject().put("label", "Editor").put("confirmed", true).put("routes", JSONObject.NULL)
-                .put("reserved", 0).put("pairing", pairing).put("inbox", entries);
-        return new JSONObject().put("v", 2).put("pairs", new JSONArray().put(pair)).put("history", history)
-                .toString().getBytes(StandardCharsets.UTF_8);
     }
 
     void run() throws Exception {
         File target = new File(runner.getTargetContext().getNoBackupFilesDir(), "endpoint.bin");
-        assertFalse("Run only on a fresh disposable emulator", target.exists());
+        assertFalse("Run only on a fresh disposable emulator", target.exists() || SqliteRecords.Companion.file(runner.getTargetContext()).exists());
         try {
             new WrappedState(runner.getTargetContext()).save(state());
+            records(runner.getTargetContext());
             activity = runner.startActivitySync(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             root = ui(() -> activity.getWindow().getDecorView());
             await("seeded inbox", () -> thread(2) != null && root.hasWindowFocus());
-            check("legacy", ui(() -> row("Untitled task", 2)));
+            check("untitled", ui(() -> row("Untitled task", 2)));
             check("titles", ui(() -> row(TITLE, 0) && row(TITLE, 1)));
             check("threadRows", ui(() -> row(TITLE, LATEST) && row(TITLE, OTHER) && thread(EARLIER) == null));
             open(LATEST);
@@ -153,48 +158,52 @@ final class ReplyKeyboardTest {
             JSONObject pending = entry.getJSONObject("pending"), pairing = entry.getJSONObject("pairing"), creds = pairing.getJSONObject("send");
             String envelope = pending.getString("envelope");
             straps.message.Context context = new straps.message.Context(pairing.getString("pair"), creds.getString("route"), pending.getString("mid"), "app-to-editor");
-            straps.message.Message reply = straps.message.Codec.INSTANCE.decode(straps.message.Codec.INSTANCE.key(creds.getString("key")), context, envelope);
-            check("routing", mid(EARLIER).equals(reply.getReplyTo()));
-            check("replyText", draft.equals(reply.getText()));
-            checkImplicitTarget(context, straps.message.Codec.INSTANCE.key(creds.getString("key")));
-            check("replyVersion", new JSONObject(new String(java.util.Base64.getUrlDecoder().decode(envelope.split("\\.")[0]), StandardCharsets.UTF_8)).getInt("v") == 1 && reply.getFrom() == null);
+            straps.message.Chunk chunk = straps.message.Codec.INSTANCE.decodeChunk(straps.message.Codec.INSTANCE.key(creds.getString("key")), context, envelope);
+            JSONArray sent = new JSONArray(chunk.getData());
+            JSONObject reply = sent.getJSONObject(0), body = reply.getJSONObject("body");
+            check("routing", sent.length() == 1 && "session.send".equals(reply.getString("type")) && mid(100).equals(reply.getString("thread")) && mid(EARLIER).equals(body.getString("reply")));
+            check("replyText", draft.equals(body.getString("text")));
+            check("replyStored", reply.toString().equals(pending.getJSONObject("record").toString()) && entry.getInt("reserved") == 1);
+            checkImplicitTarget();
+            check("replyVersion", new JSONObject(new String(java.util.Base64.getUrlDecoder().decode(envelope.split("\\.")[0]), StandardCharsets.UTF_8)).getInt("v") == 6
+                    && chunk.getSeq() == 1 && chunk.getPart() == 1 && chunk.getTotal() == 1 && chunk.getSentAt() == reply.getLong("at"));
         } finally {
-            if (activity != null) runner.runOnMainSync(activity::finish);
-            if (target.exists()) assertTrue("Delete disposable endpoint state", target.delete());
+            TestRecords.reset(runner, activity);
         }
     }
 
-    private void checkImplicitTarget(straps.message.Context context, byte[] key) {
+    private void checkImplicitTarget() {
         boolean[] targets = ui(() -> {
-            straps.message.ChatEntry first = incoming(EARLIER), next = incoming(LATEST);
+            TestRecords seed = new TestRecords();
+            straps.message.ChatEntry first = incoming(seed, EARLIER), next = incoming(seed, LATEST);
             String[] sent = new String[1];
             MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
                     outgoing -> {
-                        sent[0] = straps.message.Codec.INSTANCE.encode(key, context, new straps.message.Message(outgoing.getText(), outgoing.getReplyTo()));
+                        sent[0] = outgoing.getType() + " " + outgoing.getThread() + " " + outgoing.getReply();
                         return kotlin.Unit.INSTANCE;
-                    }, (pair, mids) -> kotlin.Unit.INSTANCE);
+                    }, (pair, ids) -> kotlin.Unit.INSTANCE);
             view.setLocked(false);
-            view.update(java.util.Collections.singletonList(first), java.util.Collections.emptyList(), true);
+            view.update(seed.history(first), true);
             View screen = view.getRoot();
-            screen.findViewWithTag("thread:" + first.getMid()).performClick();
+            screen.findViewWithTag("thread:" + first.getId()).performClick();
             EditText input = screen.findViewWithTag("composer");
             input.setText("Draft");
-            view.update(java.util.Arrays.asList(first, next), java.util.Collections.emptyList(), true);
+            view.update(seed.history(first, next), true);
             screen.findViewWithTag("send").performClick();
             TextView target = screen.findViewWithTag("quote");
             boolean pinned = target.getText().toString().contains(body(EARLIER)) &&
-                    first.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
+                    ("session.send " + mid(100) + " " + first.getId()).equals(sent[0]);
             input.setText("");
             input.setText("New reply");
             screen.findViewWithTag("send").performClick();
             boolean reset = target.getText().toString().contains(body(LATEST)) &&
-                    next.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
-            screen.findViewWithTag("reply:" + first.getMid()).performClick();
+                    ("session.send " + mid(100) + " " + next.getId()).equals(sent[0]);
+            screen.findViewWithTag("reply:" + first.getId()).performClick();
             input.setText("");
             input.setText("Selected reply");
             screen.findViewWithTag("send").performClick();
             boolean selected = target.getText().toString().contains(body(EARLIER)) &&
-                    first.getMid().equals(straps.message.Codec.INSTANCE.decode(key, context, sent[0]).getReplyTo());
+                    ("session.send " + mid(100) + " " + first.getId()).equals(sent[0]);
             return new boolean[]{pinned, reset, selected};
         });
         check("implicitTarget", targets[0]);
@@ -202,9 +211,12 @@ final class ReplyKeyboardTest {
         check("explicitTarget", targets[2]);
     }
 
-    private static straps.message.ChatEntry incoming(int index) {
-        straps.message.Message message = new straps.message.Message(body(index), null, TITLE, mid(100));
-        return new straps.message.ChatEntry(FIRST_MID, "Editor", mid(index), message, false, false, false);
+    private static straps.message.ChatEntry incoming(TestRecords seed, int index) {
+        try {
+            return seed.entry(FIRST_MID, "Editor", mid(index), "session.message", mid(100), new JSONObject().put("role", "assistant").put("text", body(index)), false);
+        } catch (org.json.JSONException failure) {
+            throw new AssertionError(failure);
+        }
     }
 
     private static String mid(int index) { return String.format(Locale.ROOT, "%032x", index); }

@@ -411,6 +411,7 @@ class PairingSession(
                 PairRefusal.Reason.DUPLICATE_LABEL -> "A pair named like \"${bundle.label}\" already exists. Pair again with a different label on the machine."
                 PairRefusal.Reason.LIMIT -> "Remove a pair you no longer use, then start again."
                 PairRefusal.Reason.INVALID -> "The machine sent an unusable pairing; nothing was saved."
+                PairRefusal.Reason.REMOVED -> "Run straps-message-client pair on the machine again and use the new code."
             })
         }
         val existing = client.pairs()

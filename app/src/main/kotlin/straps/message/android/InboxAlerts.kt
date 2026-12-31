@@ -33,9 +33,9 @@ internal object InboxAlerts {
         flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
     }
 
-    fun clearRead(context: Context, history: List<straps.message.ChatEntry>) {
+    fun clearRead(context: Context, history: straps.message.History) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val unread = Conversations.group(history, emptyList()).filterValues(InboxRefresh::keepAlert).keys
+        val unread = Conversations.group(history).filterValues(InboxRefresh::keepAlert).keys
             .map { launch(context, it).dataString }.toSet()
         manager.activeNotifications.filter { it.id == 2 && it.tag !in unread }.forEach { manager.cancel(it.tag, it.id) }
     }

@@ -12,8 +12,6 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.os.Handler
-import android.os.Looper
 
 internal object RefreshSchedule {
     private const val JOB = 1
@@ -82,32 +80,16 @@ class LiveRefresh : Service() {
             }
     }
 
-    private val handler = Handler(Looper.getMainLooper())
-    @Volatile private var session: Runnable? = null
-
     override fun onBind(intent: Intent) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == STOP) {
             stop()
-        } else if (session == null) {
+        } else if (!running) {
             try {
                 startForeground(1, notification())
                 running = true
-                val poll = object : Runnable {
-                    override fun run() {
-                        if (session !== this) return
-                        try {
-                            MainActivity.background(applicationContext, { session === this }) {
-                                if (session === this) handler.postDelayed(this, 5000)
-                            }
-                        } catch (_: RuntimeException) {
-                            stop()
-                        }
-                    }
-                }
-                session = poll
-                poll.run()
+                MainActivity.live(applicationContext)
             } catch (_: RuntimeException) {
                 stop()
             }
@@ -138,9 +120,8 @@ class LiveRefresh : Service() {
     }
 
     private fun cancel() {
-        session = null
         running = false
-        handler.removeCallbacksAndMessages(null)
+        MainActivity.pollRoutes()
     }
 
     override fun onDestroy() {
