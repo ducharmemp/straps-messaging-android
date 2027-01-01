@@ -17,6 +17,8 @@ class MemoryRecords : RecordStore {
     var missing = false
     var transactions = 0
     var reads = 0
+    var sectionWrites = 0
+    var skippedWrites = 0
 
     @Synchronized override fun open(create: Boolean) {
         check(create || !missing) { "record store missing" }
@@ -57,13 +59,13 @@ class MemoryRecords : RecordStore {
     @Synchronized override fun closed() = access { closed.toList() }
     @Synchronized override fun close(closure: StoredClosure) = access { closed.add(closure); Unit }
     @Synchronized override fun skipped(pair: String) = access { skipped[pair].orEmpty() }
-    @Synchronized override fun replaceSkipped(pair: String, ids: Set<String>) = access { skipped[pair] = ids }
+    @Synchronized override fun replaceSkipped(pair: String, ids: Set<String>) = access { skippedWrites++; skipped[pair] = ids }
     fun alerted(pair: String) = access { alerted.filter { it.first == pair }.map { it.second }.toSet() }
     @Synchronized override fun threads() = access { threads.values.toList() }
     @Synchronized override fun putThread(thread: StoredThread) = access { threads[thread.pair to thread.thread] = thread }
     @Synchronized override fun deleteThread(pair: String, thread: String) = access { threads.remove(pair to thread); Unit }
     @Synchronized override fun sections() = access { sections.values.toList() }
-    @Synchronized override fun putSection(section: StoredSection) = access { sections[section.pair to section.name] = section }
+    @Synchronized override fun putSection(section: StoredSection) = access { sectionWrites++; sections[section.pair to section.name] = section }
     @Synchronized override fun parts(pair: String) = access { parts[pair].orEmpty() }
     @Synchronized override fun replaceParts(pair: String, parts: List<StreamPart>) = access { this.parts[pair] = parts }
     @Synchronized override fun inbound(pair: String) = access { inbound[pair] ?: Inbound(0, emptySet()) }

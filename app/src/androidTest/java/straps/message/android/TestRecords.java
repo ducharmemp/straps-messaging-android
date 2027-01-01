@@ -10,12 +10,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.json.JSONObject;
 import straps.message.ChatEntry;
 import straps.message.EndpointClient;
 import straps.message.History;
+import straps.message.MachineInfo;
 import straps.message.Sessions;
 import straps.message.StoredRecord;
 import straps.message.StoredThread;
@@ -27,6 +29,7 @@ final class TestRecords {
     final Map<String, String> labels = new HashMap<>();
     final Map<String, Sessions> sessions = new HashMap<>();
     final Map<String, Long> machineAge = new HashMap<>();
+    final Map<String, MachineInfo> machines = new LinkedHashMap<>();
     List<StoredThread> threads = Collections.emptyList();
 
     static ObjectNode body(JSONObject body) {
@@ -39,7 +42,7 @@ final class TestRecords {
     }
 
     History history(ChatEntry... rows) {
-        return new History(Arrays.asList(rows), threads, sessions, machineAge, labels, Collections.emptyList());
+        return new History(Arrays.asList(rows), threads, sessions, machineAge, labels, Collections.emptyList(), machines);
     }
 
     static StoredRecord stored(String pair, String id, String thread, String type, long receivedAt, JSONObject body, boolean unread) throws Exception {
@@ -64,7 +67,7 @@ final class TestRecords {
         if (loaded != null) loaded.close();
         long deadline = SystemClock.uptimeMillis() + 30000;
         while (polling() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50);
-        assertFalse("Poll threads stopped before state cleanup", polling());
+        assertFalse("Relay threads stopped before state cleanup", polling());
         SqliteRecords rows = (SqliteRecords) records.get(null);
         records.set(null, null);
         if (rows != null) rows.close();
@@ -74,7 +77,7 @@ final class TestRecords {
     }
 
     private static boolean polling() {
-        for (Thread thread : Thread.getAllStackTraces().keySet()) if (thread.getName().startsWith("poll-")) return true;
+        for (Thread thread : Thread.getAllStackTraces().keySet()) if (thread.getName().matches("(poll|live|watch)-.*")) return true;
         return false;
     }
 }

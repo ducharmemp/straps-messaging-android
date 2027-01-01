@@ -1,8 +1,8 @@
 # straps-messaging-android
 
-straps-messaging-android is the Android app for [straps-messaging](https://github.com/ducharmemp/straps-messaging); the phone shows it as Straps Messages. It shows messages from Straps agents, sends your replies, and pairs with up to 16 machines. [Straps](https://github.com/ducharmemp/straps) runs a coding agent inside Neovim; with straps-messaging, the agent can send you updates and ask you questions while you are away from the editor.
+straps-messaging-android is the Android app for [straps-messaging](https://github.com/ducharmemp/straps-messaging); the phone shows it as Straps Messages. It shows messages from Straps agents, sends your replies, shows the CPU, memory and network use of your machines, and pairs with up to 16 machines. [Straps](https://github.com/ducharmemp/straps) runs a coding agent inside Neovim; with straps-messaging, the agent can send you updates and ask you questions while you are away from the editor.
 
-The app checks for messages in the background once you confirm a machine. Tap `⋮` (Manage machines) to open the Machines screen, where you change refresh settings and enable notifications. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page, and links you choose to open, in the browser. It encrypts pairs, keys and pending sends with a key held in the Android keystore (AndroidKeyStore), and keeps received records in a private database that backups exclude. It makes no paid API calls.
+The app checks for messages in the background once you confirm a machine. Tap `⋮` (Settings) to open the Settings screen, where you pair and remove machines, change refresh settings and enable notifications. The app contacts only the relay origins of your pairs (each relay's HTTPS address) and opens the relay approval page, and links you choose to open, in the browser. It encrypts pairs, keys and pending sends with a key held in the Android keystore (AndroidKeyStore), and keeps received records in a private database that backups exclude. It makes no paid API calls.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ The APK carries the build machine's debug signing key, so a build signed with an
 
 ## Pair and manage machines
 
-On the Messages screen, tap `⋮` (Manage machines). If you have no pairs, tap Manage machines on the empty list. Select Pair with machine and scan the QR code that `straps-message-client pair` prints, or type the relay origin and code (see [the pairing procedure](https://github.com/ducharmemp/straps-messaging#pair-with-a-code)). The app requests camera permission when you select Scan and reports a denial in the status line. To import an app-role pairing file (the `app` object from [Provision a pair manually](https://github.com/ducharmemp/straps-messaging/blob/main/relay/README.md#provision-a-pair-manually), saved as a file), select Import pairing document and choose the file in the system picker.
+On the Messages or Machines screen, tap `⋮` (Settings). If you have no pairs, tap Open settings on the empty list. Select Pair with machine and scan the QR code that `straps-message-client pair` prints, or type the relay origin and code (see [the pairing procedure](https://github.com/ducharmemp/straps-messaging#pair-with-a-code)). The app requests camera permission when you select Scan and reports a denial in the status line. To import an app-role pairing file (the `app` object from [Provision a pair manually](https://github.com/ducharmemp/straps-messaging/blob/main/relay/README.md#provision-a-pair-manually), saved as a file), select Import pairing document and choose the file in the system picker.
 
 During pairing the app shows the machine's label, the relay origin (with a warning when it matches none of your pairs), the pair ID and the remaining session time, counting down each second. It disables **Import** when fewer than 30 seconds remain.
 
@@ -43,14 +43,14 @@ Removing a machine deletes its records, its session list and any pending message
 
 ## Messages
 
-While the Messages screen or a conversation is open, the app holds one request open per confirmed machine. The relay answers when a message arrives, or after 8 seconds with nothing, and the app then asks again. Each answer carries up to 32 envelopes, which the app saves together before it acknowledges them. After a relay error the app waits 5 seconds, then doubles the wait after each further error up to 60 seconds. Tap `↻` (Refresh inbox) to end that wait. When the status line is empty or shows an earlier check report, the app writes each machine whose check fails there; `↻` shows the failures at any time. Tap the status line to read the full report. The app stops checking while a pairing runs, while a confirmation dialog is open and on the Machines screen. A check that finishes while the Machines screen is open shows its result when you return to Messages. The app deletes records 30 days after it received them, at most once a day, and never deletes a Pending message or an open request.
+While the Messages screen, the Machines screen or a conversation is open, the app holds one request open per confirmed machine. The relay answers when a message arrives, or after 8 seconds with nothing, and the app then asks again. Each answer carries up to 32 envelopes, which the app saves together before it acknowledges them. After a relay error the app waits 5 seconds, then doubles the wait after each further error up to 60 seconds. Tap `↻` (Refresh inbox) to end that wait. When the status line is empty or shows an earlier check report, the app writes each machine whose check fails there; `↻` shows the failures at any time. Tap the status line to read the full report. The app stops checking while a pairing runs, while a confirmation dialog is open and on the Settings screen. A check that finishes while the Settings screen is open shows its result when you leave Settings. The app deletes records 30 days after it received them, at most once a day, and never deletes a Pending message or an open request.
 
 ### Background refresh
 
-On the Messages screen, tap `⋮` (Manage machines) to open the Machines screen. **Tap Enable notifications to receive alerts on Android 13 and later.** Grant permission when Android asks. Send a test message from a confirmed machine with the app in the background. Tap the alert to open the conversation. Alerts omit message contents and stay off the lock screen. Without notification permission, refresh still saves messages. If Android stops the app between saving and posting an alert, check the inbox for unread messages.
+On the Messages or Machines screen, tap `⋮` to open Settings. **Tap Enable notifications to receive alerts on Android 13 and later.** Grant permission when Android asks. Send a test message from a confirmed machine with the app in the background. Tap the alert to open the conversation. Alerts omit message contents and stay off the lock screen. Without notification permission, refresh still saves messages. If Android stops the app between saving and posting an alert, check the inbox for unread messages.
 
 - Periodic refresh requests a check every 15 minutes when the phone has a network connection. Android can delay the check. Tap Turn off periodic refresh to opt out.
-- Tap Start live refresh to keep the same open request per machine while the app is in the background. Tap Stop on the service notification or Stop live refresh in Machines to end the session. Live refresh uses more battery and data. Android 15 limits background data sync time. Start another session from Machines after a timeout.
+- Tap Start live refresh to keep the same open request per machine while the app is in the background. Tap Stop on the service notification or Stop live refresh in Settings to end the session. Live refresh uses more battery and data. Android 15 limits background data sync time. Start another session from Settings after a timeout.
 - To stop all background checks, turn off periodic refresh and stop live refresh. A request in progress can finish.
 
 The Messages screen lists open requests first, under Requests, then conversations by most recent activity, then listed sessions that hold no messages. The app shows each conversation's Straps session title as its task name. Search by task name, machine label or message text. Tap a row to open the conversation. The count shows unread messages. The app marks incoming rows read as they come into view. Rows outside the visible area stay unread until you scroll to them. Each row shows the machine label, the session status and the time the phone received the latest message (the date for an earlier day).
@@ -73,6 +73,60 @@ The app renders Markdown in assistant and agent messages: headings, bold, italic
 - The app counts table cells from the start of the message. The table that takes the count past 500, and each later table, appears as source text. A table also appears as source text when a row has more cells than the header. In a message with a table of more than 10,000 cells, table rows appear as ordinary text.
 - A message appears as source text when it exceeds 16,384 characters, 500 `[` characters, 200 separate blocks or 1,000 style ranges. Lists and quotes stop indenting after six levels.
 - Link reference definitions, such as `[docs]: https://example.com`, stay visible as text.
+
+## Machines
+
+Tap the **Machines** tab beside **Messages** to see one card per confirmed machine. Back returns to Messages. A tapped notification opens its conversation from either tab. While a conversation has an open request, the Messages tab shows the number of open requests in all conversations, for example `Messages (2)`. The number changes while the Machines tab is open.
+
+Each card shows the machine's label, host name, operating system, kernel, architecture, CPU model, core count, memory size and time since boot. While the tab is open, the card also shows:
+
+- the total CPU use and one bar per logical core
+- memory and swap, used and total
+- the 1, 5 and 15 minute load averages
+- the network receive and transmit rates in bytes per second
+- graphs of the CPU use and the network rates for the last 60 samples
+- the processes that Straps sessions started, under each session's title, with the name, process ID, CPU use and memory of each. CPU use is a percentage of one core, so it can exceed 100%. The machine sends at most 20 processes without their arguments, and the card shows `N more processes not shown` for the others. A process whose session the app does not know appears under `Untitled session`.
+
+The machine sends a sample about every 2 seconds. The app asks for 60 seconds of samples when you open the tab and asks again every 45 seconds while it stays open. The app stops asking when you leave the tab or the app, and the machine then sends samples for at most 60 more seconds. Each request uses one of the pair's 1,048,576 sends. After a request fails, the app sends a new one 5 seconds later, and each failed request also uses one send. The app keeps the samples in memory and starts new graphs each time you open the tab.
+
+**Live data requires a running Neovim with `inbound_sessions` on and a helper that supports live data.** After you update the helper or the extension, restart Neovim on that machine. The card names the reason when it has no live data:
+
+| Text | Meaning |
+| --- | --- |
+| Live | The last new sample arrived less than 10 seconds ago. |
+| Waiting for live data | No new sample has arrived since you opened the tab. |
+| Live data stopped | No new sample arrived for 10 seconds. The card dims the last values. |
+| No live data yet. Restart Neovim on this machine, or check that this phone's clock is right. | The relay accepted a request 20 seconds ago or more, no sample arrived and no read failed. |
+
+After 20 seconds without a new sample since the last accepted request, and without a failed read, the app asks every 5 minutes. This interval also applies while the card shows `Live data stopped`. To ask at once, open the Messages tab and then the Machines tab again.
+
+The card adds the first reason that applies to `Waiting for live data` or `Live data stopped`:
+
+| Reason | Meaning |
+| --- | --- |
+| A saved submission is pending for this machine. Retry it in Settings to get live data. | The pair has a Pending message. Tap Retry saved submission. |
+| No status from this machine yet | The app has not read the machine's status since it started. |
+| Editor not seen for N min | The machine last wrote its status 3 minutes ago or more. |
+| The helper on this machine does not send live data. Update the helper and restart Neovim there. | The machine does not report live support. Update `straps-message-client` there. |
+| This pair reached its send limit. Remove the machine and pair it again. | The pair has used all of its sends. |
+| Not approved on relay yet | The relay answered `401`. Approve the pair on the relay. |
+| The relay returned HTTP N | The relay answered with another error status. |
+| The relay did not answer | The last request failed without a status that the app can read. |
+| The phone could not save its state. Free storage, then force stop Straps Messages in Android settings and reopen it. | The app could not save the send before it contacted the relay, for example because the storage is full. The app then closes its saved state and the screen shows `Private state unavailable`. |
+
+The first five reasons stop the app before it sends a request, so they use no send. The app checks them again every 5 seconds.
+
+The card shows these texts in place of values:
+
+| Text | Meaning |
+| --- | --- |
+| No processes from Straps sessions | No process that a Straps session started is running. |
+| N more processes not shown | The machine left N processes out of the sample. |
+| Swap none | The machine has no swap. |
+
+**The machine ignores a request when the phone's clock differs from its own by more than 5 minutes.** The app drops a sample whose time differs from the phone's clock by more than 6 minutes, because a relay can send old samples again. Set the phone to take its time from the network.
+
+To verify, open the Machines tab while Neovim runs on a paired machine. The card shows Live, and its values change about every 2 seconds.
 
 ## Session list
 
@@ -102,7 +156,7 @@ The app saves each reply or session message before contacting the relay. A Pendi
 
 ## Upgrading
 
-Protocol v6 replaces versions 1 to 5, and no part reads the other versions. Update the app, the helper, the Neovim extension and the relay together; the procedure and its verification step are in [Upgrading](https://github.com/ducharmemp/straps-messaging#upgrading). Where you can, let every device read its waiting messages first and retry or discard pending sends. **The update keeps your pairs and drops the phone's history, its session lists and any pending message that the relay had not accepted.** To verify, open the app after the update: the Machines screen lists every pair, and a message sent from a machine arrives. An older app cannot load the state that this version saves; reinstalling an older build requires clearing app data, which deletes every pair.
+Protocol v6 replaces versions 1 to 5, and no part reads the other versions. Update the app, the helper, the Neovim extension and the relay together; the procedure and its verification step are in [Upgrading](https://github.com/ducharmemp/straps-messaging#upgrading). Where you can, let every device read its waiting messages first and retry or discard pending sends. **The update keeps your pairs and drops the phone's history, its session lists and any pending message that the relay had not accepted.** To verify, open the app after the update: the Settings screen lists every pair, and a message sent from a machine arrives. An older app cannot load the state that this version saves; reinstalling an older build requires clearing app data, which deletes every pair.
 
 ## Private state
 

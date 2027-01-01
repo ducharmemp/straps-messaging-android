@@ -181,7 +181,7 @@ final class ReplyKeyboardTest {
                     outgoing -> {
                         sent[0] = outgoing.getType() + " " + outgoing.getThread() + " " + outgoing.getReply();
                         return kotlin.Unit.INSTANCE;
-                    }, (pair, ids) -> kotlin.Unit.INSTANCE);
+                    }, (pair, ids) -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE);
             view.setLocked(false);
             view.update(seed.history(first), true);
             View screen = view.getRoot();

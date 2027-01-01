@@ -21,6 +21,8 @@ public class PrivateStateTest extends Instrumentation {
                     "chatMarkdownBold", "chatMarkdownSpeaker", "chatMarkdownCode", "chatMarkdownCodeWidth", "chatMarkdownTable",
                     "chatMarkdownPermission", "chatMarkdownDrag", "chatMarkdownLink", "chatMarkdownOpen", "chatMarkdownAdjacent", "chatMarkdownUnselected", "chatMarkdownSelect",
                     "chatMachinesKept", "chatOtherPairKept", "chatOwnPairRebuilt", "chatSelectionKept", "chatOtherPairAdopted",
+                    "machinesTab", "machinesThreads", "machinesSettings", "machinesStopped", "machinesSettingsBack", "machinesPaused", "machinesResumed", "machinesDialog", "machinesPairing", "machinesBack", "machineRequests", "machineRequestsClosed", "machineShownText", "machineUptime", "machineLost", "machineStorage", "machineNoSystem", "machineIdentity",
+                    "machineMetrics", "machineProcesses", "machineDescriptions", "machineInPlace", "machineUnseen", "machineStopped", "machineNotification",
                     "recordsSkipped", "recordsClosed", "recordsAlerted", "recordsUnreadAgain", "recordsClosedOrphan", "recordsAddedTables",
                     "subagentInbox", "subagentCollapsed", "subagentExpanded", "subagentTimeline", "subagentNoComposer", "subagentReview", "subagentBack",
                     "subagentDraftSelectable", "subagentParentDraft", "subagentStatus",
@@ -47,6 +49,8 @@ public class PrivateStateTest extends Instrumentation {
             if (counterfactual != null && counterfactual.startsWith("pairingDevice")) fail("Counterfactual did not fire: " + counterfactual);
             new ApprovalTest(this, counterfactual).run();
             if (counterfactual != null && (counterfactual.startsWith("subagent") || counterfactual.startsWith("status") || counterfactual.startsWith("requests") || counterfactual.startsWith("bubble"))) fail("Counterfactual did not fire: " + counterfactual);
+            if (counterfactual != null && counterfactual.startsWith("machine")) fail("Counterfactual did not fire: " + counterfactual);
+            result.putString("machines", "machine view checks passed");
             result.putString("subagents", "subagent checks passed");
             if (counterfactual != null && (counterfactual.startsWith("notification") || counterfactual.startsWith("refresh")))
                 fail("Counterfactual did not fire: " + counterfactual);

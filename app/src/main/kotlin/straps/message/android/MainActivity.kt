@@ -27,7 +27,6 @@ import straps.message.HttpSlots
 import straps.message.PairEntry
 import straps.message.PairingProtocol
 import straps.message.PairingSession
-import straps.message.RelayException
 import straps.message.SessionState
 import straps.message.Snapshot
 import java.security.SecureRandom
@@ -47,6 +46,10 @@ class MainActivity : Activity() {
         private val failures = java.util.concurrent.ConcurrentHashMap<String, Exception>()
         private val polledPairs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         private val poller = Poller(::polled, ::held, ::turn, ::failed)
+        private val machines = LiveMachines({ !viewing() }) { pairing ->
+            val endpoint = client!!
+            LiveMachine(endpoint.stats(pairing), { endpoint.watch(pairing.pair, it) }, failed = { storageLost(endpoint) })
+        }
         @Volatile private var restartRequired = false
         private var pendingUri: Uri? = null
         private var pendingBytes: ByteArray? = null
@@ -85,8 +88,10 @@ class MainActivity : Activity() {
 
         private fun held(): Boolean {
             val activity = visible.get()
-            return restartRequired || if (activity == null) pairing() else session != null || activity.confirming || activity.messages.managing
+            return restartRequired || if (activity == null) pairing() else session != null || activity.confirming || activity.messages.screen == Screen.SETTINGS
         }
+
+        private fun viewing() = !held() && visible.get()?.messages?.screen == Screen.MACHINES
 
         private fun storageLost(endpoint: EndpointClient) {
             if (client !== endpoint || runCatching { endpoint.pairs() }.isSuccess) return
@@ -111,8 +116,6 @@ class MainActivity : Activity() {
                 throw error
             }
         }
-
-        private fun reason(error: Exception) = (error as? RelayException)?.takeIf { it.status == 401 }?.let { "Not approved on relay yet" } ?: error.javaClass.simpleName
 
         private fun failed(pair: String, error: Exception?) {
             val before = if (error == null) failures.remove(pair) else failures.put(pair, error)
@@ -181,7 +184,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        messages = MessagesView(this, dark, ::refreshInbox, { perform { retryAll() } }, ::submit, ::readMessages)
+        messages = MessagesView(this, dark, ::refreshInbox, { perform { retryAll() } }, ::submit, ::readMessages, ::showMachines)
         status = messages.status
         status.text = "Opening private state"
         inbox = messages.pairs
@@ -250,6 +253,7 @@ class MainActivity : Activity() {
         consumeCode()
         renderSession()
         pollRoutes()
+        showMachines()
     }
     override fun onResume() {
         super.onResume()
@@ -264,12 +268,24 @@ class MainActivity : Activity() {
             LiveRefresh.onChange = null
         }
         pollRoutes()
+        showMachines()
         confirmation?.dismiss()
         confirmation = null
         sessionDialog?.dismiss()
         sessionDialog = null
         shownState = null
         super.onStop()
+    }
+
+    private val ticker = Runnable { showMachines() }
+
+    private fun showMachines() {
+        status.removeCallbacks(ticker)
+        if (visible.get().let { it != null && it !== this }) return
+        machines.sync(if (client != null && ready && viewing()) knownPairs.filter { it.confirmed }.map { it.pairing } else emptyList())
+        if (!foreground || messages.screen != Screen.MACHINES) return
+        messages.live(machines::view)
+        status.postDelayed(ticker, LiveMachine.CHECK)
     }
 
     override fun onBackPressed() {
@@ -325,7 +341,7 @@ class MainActivity : Activity() {
     private fun reportFailures() = runOnUiThread {
         val shown = status.text.toString()
         val lines = failureLines()
-        if (isDestroyed || busy || session != null || restartRequired || messages.managing || shown != (reported ?: "") || lines.isEmpty() && reported == null) return@runOnUiThread
+        if (isDestroyed || busy || session != null || restartRequired || messages.screen == Screen.SETTINGS || shown != (reported ?: "") || lines.isEmpty() && reported == null) return@runOnUiThread
         reported = lines.joinToString("\n").ifEmpty { "Refresh finished" }
         status.text = reported
     }
@@ -424,6 +440,7 @@ class MainActivity : Activity() {
             if (snapshot == null) messages.clear() else messages.update(snapshot.history, confirmed)
             pollRoutes()
             openTarget()
+            showMachines()
         }
     }
 
@@ -654,6 +671,7 @@ class MainActivity : Activity() {
 
     private fun showRestartRequired() {
         ready = false
+        showMachines()
         controls.forEach { it.isEnabled = false }
         messages.clear()
         inbox.removeAllViews()

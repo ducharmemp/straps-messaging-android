@@ -46,10 +46,16 @@ import org.json.JSONObject;
 import straps.message.ChatEntry;
 import straps.message.EndpointClient;
 import straps.message.EndpointStore;
+import straps.message.MachineInfo;
+import straps.message.MachineProcess;
+import straps.message.MachineSystem;
+import straps.message.Sample;
 import straps.message.SessionItem;
+import straps.message.SessionProcesses;
 import straps.message.Sessions;
 import straps.message.Snapshot;
 import straps.message.StoredThread;
+import straps.message.Usage;
 import static junit.framework.Assert.*;
 
 final class ApprovalTest {
@@ -115,6 +121,8 @@ final class ApprovalTest {
             await(root, "warm notification", () -> find(root, TextView.class, "Conversation no longer available") != null);
             check("notificationIntent", ui(() -> find(root, Button.class, "Approve on relay") != null));
             checkMachines(shown, root, app.getString("pair"));
+            runner.runOnMainSync(shown::onBackPressed);
+            checkTabs(shown, root, app.getString("pair"));
             checkChat(shown);
             checkStatus(shown);
             checkSubagents(shown);
@@ -122,6 +130,7 @@ final class ApprovalTest {
             checkMarkdown(shown);
             checkConversation(shown);
             checkRebuild(shown);
+            checkLive(shown);
         } finally {
             runner.removeMonitor(browser);
             RefreshSchedule.INSTANCE.set(runner.getTargetContext(), false);
@@ -166,7 +175,7 @@ final class ApprovalTest {
 
     private MessagesView view(Activity activity, List<Outgoing> submitted) {
         MessagesView view = new MessagesView(activity, false, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE,
-                outgoing -> { submitted.add(outgoing); return kotlin.Unit.INSTANCE; }, (pair, ids) -> kotlin.Unit.INSTANCE);
+                outgoing -> { submitted.add(outgoing); return kotlin.Unit.INSTANCE; }, (pair, ids) -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE);
         view.setLocked(false);
         return view;
     }
@@ -176,18 +185,189 @@ final class ApprovalTest {
         client.setAccessible(true);
         records.setAccessible(true);
         String id = "99999999999999999999999999999999";
-        assertTrue("Insert a record while Machines is open", ((SqliteRecords) records.get(null)).insert(TestRecords.stored(pair, id, THREAD, "session.message", System.currentTimeMillis(),
-                new JSONObject().put("role", "assistant").put("text", "Arrived on Machines"), true)));
+        assertTrue("Insert a record while Settings is open", ((SqliteRecords) records.get(null)).insert(TestRecords.stored(pair, id, THREAD, "session.message", System.currentTimeMillis(),
+                new JSONObject().put("role", "assistant").put("text", "Arrived on Settings"), true)));
         Method update = MainActivity.class.getDeclaredMethod("update", String.class, boolean.class, boolean.class, Snapshot.class);
         update.setAccessible(true);
         update.invoke(activity, "", true, false, ((EndpointClient) client.get(null)).snapshot());
         runner.waitForIdleSync();
-        assertTrue("Machines stays open when a turn completes", ui(() -> find(root, Button.class, "Approve on relay") != null && root.findViewWithTag("thread:" + id) == null));
+        assertTrue("Settings stays open when a turn completes", ui(() -> find(root, Button.class, "Approve on relay") != null && root.findViewWithTag("thread:" + id) == null));
         runner.runOnMainSync(activity::onBackPressed);
         runner.waitForIdleSync();
         check("chatMachinesKept", ui(() -> find(root, Button.class, "Approve on relay") == null && root.findViewWithTag("thread:" + id) != null));
         runner.runOnMainSync(() -> root.findViewWithTag("machines").performClick());
         runner.waitForIdleSync();
+    }
+
+    private void checkTabs(Activity activity, View root, String pair) throws Exception {
+        runner.runOnMainSync(() -> root.findViewWithTag("tab:machines").performClick());
+        runner.waitForIdleSync();
+        check("machinesTab", ui(() -> root.findViewWithTag("tab:machines").isSelected() && !root.findViewWithTag("tab:messages").isSelected() && root.findViewWithTag("machine:" + pair) != null
+                && root.findViewWithTag("back") == null));
+        await(root, "live note", () -> root.findViewWithTag("live:" + pair) != null
+                && ((TextView) root.findViewWithTag("live:" + pair)).getText().toString().startsWith("Waiting for live data. "));
+        check("machinesThreads", threads("live-") == 1 && threads("watch-") == 1);
+        runner.runOnMainSync(() -> root.findViewWithTag("machines").performClick());
+        runner.waitForIdleSync();
+        check("machinesSettings", ui(() -> find(root, Button.class, "Approve on relay") != null && root.findViewWithTag("tab:machines") == null && find(root, TextView.class, "Settings") != null));
+        check("machinesStopped", settled(0));
+        runner.runOnMainSync(activity::onBackPressed);
+        check("machinesSettingsBack", ui(() -> root.findViewWithTag("tab:machines") != null && root.findViewWithTag("tab:machines").isSelected()));
+        assertTrue("Live threads before the Activity stops", settled(1));
+        assertTrue("Activity moved to the background", ui(() -> activity.moveTaskToBack(true)));
+        check("machinesPaused", settled(0));
+        runner.getTargetContext().startActivity(new Intent(runner.getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        await(root, "Machines tab after the return", () -> root.hasWindowFocus() && root.findViewWithTag("tab:machines") != null && root.findViewWithTag("tab:machines").isSelected());
+        check("machinesResumed", settled(1));
+        java.lang.reflect.Method choose = MainActivity.class.getDeclaredMethod("choosePairing");
+        choose.setAccessible(true);
+        Field confirmation = MainActivity.class.getDeclaredField("confirmation");
+        confirmation.setAccessible(true);
+        ui(() -> { try { return choose.invoke(activity); } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); } });
+        android.app.AlertDialog dialog = (android.app.AlertDialog) ui(() -> { try { return confirmation.get(activity); } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); } });
+        assertTrue("Confirmation dialog shown", dialog != null && ui(dialog::isShowing));
+        check("machinesDialog", settled(0));
+        runner.runOnMainSync(() -> dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick());
+        assertTrue("Live threads after the dialog closes", settled(1));
+        Field client = MainActivity.class.getDeclaredField("client"), session = MainActivity.class.getDeclaredField("session");
+        client.setAccessible(true);
+        session.setAccessible(true);
+        session.set(null, new straps.message.PairingSession((EndpointClient) client.get(null), new straps.message.HttpSlots("https://relay.example", url -> { throw new AssertionError("unused"); }),
+                "https://relay.example", new byte[16], new straps.message.AppSecrets(new byte[32], null, null), new straps.message.Timing(1, 1, 1, 1, 1), new java.security.SecureRandom(), () -> 0L, state -> kotlin.Unit.INSTANCE));
+        check("machinesPairing", settled(0));
+        session.set(null, null);
+        assertTrue("Live threads after the pairing session ends", settled(1));
+        runner.runOnMainSync(activity::onBackPressed);
+        check("machinesBack", ui(() -> root.findViewWithTag("tab:messages").isSelected() && !activity.isFinishing()));
+    }
+
+    private static boolean settled(int each) {
+        long deadline = SystemClock.uptimeMillis() + 30000;
+        while ((threads("live-") != each || threads("watch-") != each) && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50);
+        return threads("live-") == each && threads("watch-") == each;
+    }
+
+    private static int threads(String prefix) {
+        int count = 0;
+        for (Thread thread : Thread.getAllStackTraces().keySet()) if (thread.getName().startsWith(prefix)) count++;
+        return count;
+    }
+
+    private static Sample sample(int cpu, int cut, MachineProcess... processes) {
+        List<SessionProcesses> sessions = processes.length == 0 ? Collections.emptyList() : Collections.singletonList(new SessionProcesses(THREAD, Arrays.asList(processes)));
+        return new Sample(TestRecords.AT, cpu, Arrays.asList(5, 95), Arrays.asList(0.5, 1.0, 2.0), new Usage(1L << 30, 4L << 30), new Usage(0, 1L << 30), 2048, 1024, sessions, cut);
+    }
+
+    private void checkLive(Activity activity) throws Exception {
+        TestRecords seed = new TestRecords();
+        ChatEntry first = message(seed, "33333333333333333333333333333333", "assistant", "First output");
+        ChatEntry second = message(seed, "44444444444444444444444444444444", "assistant", "Second output");
+        seed.sessions.put(PAIR, new Sessions(Collections.singletonList(item(THREAD, "working", null)), 0, TestRecords.AT + 1));
+        seed.machineAge.put(PAIR, 5_000L);
+        MachineSystem system = new MachineSystem("NixOS", "6.18", "x86_64", "Ryzen", 2, 4L << 30, TestRecords.AT - 90_000_000L);
+        seed.machines.put(PAIR, new MachineInfo("rincewind", null, true));
+        MessagesView[] made = new MessagesView[1];
+        View screen = ui(() -> {
+            made[0] = view(activity, new ArrayList<>());
+            activity.setContentView(made[0].getRoot());
+            made[0].update(seed.history(first), true);
+            made[0].getRoot().findViewWithTag("tab:machines").performClick();
+            return made[0].getRoot();
+        });
+        MessagesView view = made[0];
+        View card = ui(() -> screen.findViewWithTag("machine:" + PAIR));
+        check("machineNoSystem", card != null && ui(() -> find(card, TextView.class, "rincewind") != null && find(card, TextView.class, "Editor") != null && screen.findViewWithTag("metrics:" + PAIR).getVisibility() == View.GONE));
+        seed.machines.put(PAIR, new MachineInfo("rincewind", system, true));
+        runner.runOnMainSync(() -> view.refresh(seed.history(first)));
+        check("machineIdentity", ui(() -> screen.findViewWithTag("machine:" + PAIR) == card && shows(card, "NixOS · 6.18 · x86_64") && shows(card, "Ryzen · 2 cores · 4.0 GiB")));
+        List<Sample> samples = new ArrayList<>();
+        samples.add(sample(80, 0));
+        samples.add(sample(23, 3, new MachineProcess(4242, "cargo", 312, 1L << 20)));
+        LiveView[] live = {new LiveView(LiveStatus.LIVE, samples, null, null)};
+        runner.runOnMainSync(() -> view.live(pair -> live[0]));
+        await(screen, "machine layout", () -> screen.findViewWithTag("cpu-history:" + PAIR).getHeight() > 0 && screen.findViewWithTag("cores:" + PAIR).getHeight() > 0 && screen.findViewWithTag("cpu:" + PAIR).getWidth() > 0);
+        check("machineMetrics", ui(() -> shows(card, "[Live]") && shows(card, "CPU 23%") && shows(card, "Memory 1.0 GiB of 4.0 GiB") && shows(card, "Swap 0 B of 1.0 GiB") && shows(card, "Load 0.50 · 1.00 · 2.00")
+                && shows(card, "Network receive 2.0 KiB/s · transmit 1.0 KiB/s") && shows(card, "Up 1 d 1 h")));
+        check("machineProcesses", ui(() -> {
+            View processes = screen.findViewWithTag("processes:" + PAIR);
+            return shows(processes, "[Listed task]") && shows(processes, "[cargo][PID 4242 · 312% · 1.0 MiB]") && shows(card, "3 more processes not shown");
+        }));
+        check("machineDescriptions", ui(() -> "CPU 23%".contentEquals(screen.findViewWithTag("cpu:" + PAIR).getContentDescription())
+                && "Use per core: 5%, 95%".contentEquals(screen.findViewWithTag("cores:" + PAIR).getContentDescription())
+                && "Memory 1.0 GiB of 4.0 GiB".contentEquals(screen.findViewWithTag("memory:" + PAIR).getContentDescription())
+                && "Swap 0 B of 1.0 GiB".contentEquals(screen.findViewWithTag("swap:" + PAIR).getContentDescription())
+                && "CPU history, 2 samples: latest 23%, highest 80%".contentEquals(screen.findViewWithTag("cpu-history:" + PAIR).getContentDescription())
+                && screen.findViewWithTag("network-history:" + PAIR).getContentDescription().toString().startsWith("Network history, 2 samples: receive latest 2.0 KiB/s")));
+        runner.runOnMainSync(() -> view.refresh(seed.history(first)));
+        check("machineUptime", ui(() -> shows(card, "Up 1 d 1 h")));
+        seed.machines.put(PAIR, new MachineInfo("rince\u202Ewind\uDB40\uDC41", system, true));
+        List<Sample> named = new ArrayList<>(samples);
+        named.add(sample(23, 0, new MachineProcess(1, "car\uDB40\uDC41go", 0, 0)));
+        runner.runOnMainSync(() -> { view.refresh(seed.history(first)); view.live(pair -> new LiveView(LiveStatus.LIVE, named, null, null)); });
+        check("machineShownText", ui(() -> shows(card, "[rince\uFFFDwind\uFFFD]") && shows(card, "[car\uFFFDgo]")));
+        ChatEntry asked = prompt(seed, "55555555555555555555555555555555", THREAD, REQUEST, "permission", "Run it?", false, "Yes");
+        ChatEntry question = prompt(seed, "66666666666666666666666666666666", CHILD, "99999999999999999999999999999999", "question", "Which one?", true);
+        runner.runOnMainSync(() -> view.refresh(seed.history(first, asked)));
+        boolean one = ui(() -> tab(screen, "Messages (1)", "Messages, 1 open request"));
+        seed.sessions.put(PAIR, new Sessions(Arrays.asList(item(THREAD, "working", null), item(CHILD, "working", null)), 0, TestRecords.AT + 1));
+        runner.runOnMainSync(() -> view.refresh(seed.history(first, asked, question)));
+        check("machineRequests", one && ui(() -> tab(screen, "Messages (2)", "Messages, 2 open requests") && screen.findViewWithTag("tab:machines").isSelected()));
+        runner.runOnMainSync(() -> view.refresh(seed.history(first)));
+        check("machineRequestsClosed", ui(() -> tab(screen, "Messages", "Messages")));
+        View meter = ui(() -> screen.findViewWithTag("cpu:" + PAIR));
+        android.widget.ScrollView list = ui(() -> screen.findViewWithTag("list"));
+        runner.runOnMainSync(() -> ((ViewGroup) list.getChildAt(0)).setMinimumHeight(list.getHeight() * 2));
+        await(screen, "scrollable machines", () -> !list.isLayoutRequested() && list.canScrollVertically(1));
+        int offset = ui(() -> { list.scrollTo(0, 60); return list.getScrollY(); });
+        samples.add(sample(41, 0));
+        live[0] = new LiveView(LiveStatus.LIVE, samples, null, null);
+        runner.runOnMainSync(() -> view.live(pair -> live[0]));
+        runner.waitForIdleSync();
+        check("machineInPlace", ui(() -> screen.findViewWithTag("cpu:" + PAIR) == meter && "CPU 41%".contentEquals(meter.getContentDescription()) && offset == 60 && list.getScrollY() == offset
+                && shows(card, "No processes from Straps sessions") && screen.findViewWithTag("cut:" + PAIR).getVisibility() == View.GONE));
+        seed.machineAge.put(PAIR, 179_000L);
+        runner.runOnMainSync(() -> view.refresh(seed.history(first)));
+        boolean before = !ui(() -> shows(card, "Editor not seen for 3 min"));
+        seed.machineAge.put(PAIR, 181_000L);
+        runner.runOnMainSync(() -> view.refresh(seed.history(first, second)));
+        check("machineUnseen", before && ui(() -> screen.findViewWithTag("tab:machines").isSelected() && screen.findViewWithTag("machine:" + PAIR) == card && card.isAttachedToWindow()
+                && shows(card, "Editor not seen for 3 min") && screen.findViewWithTag("thread:" + second.getId()) == null));
+        live[0] = new LiveView(LiveStatus.STOPPED, samples, straps.message.Watch.UNSEEN, null);
+        runner.runOnMainSync(() -> view.live(pair -> live[0]));
+        check("machineStopped", ui(() -> shows(card, "Live data stopped. Editor not seen for 3 min") && screen.findViewWithTag("metrics:" + PAIR).getAlpha() < 1f));
+        runner.runOnMainSync(() -> view.openNotification(Conversations.INSTANCE.sessionKey(PAIR, THREAD)));
+        boolean opened = ui(() -> showsReply(screen, second) && screen.findViewWithTag("tab:machines") == null);
+        runner.runOnMainSync(view::back);
+        check("machineNotification", opened && ui(() -> screen.findViewWithTag("tab:messages").isSelected() && screen.findViewWithTag("thread:" + second.getId()) != null));
+        Exception unsaved = null;
+        try {
+            new WrappedState(new android.content.ContextWrapper(runner.getTargetContext()) {
+                @Override public File getNoBackupFilesDir() { return new File("/proc/straps"); }
+            }).save(new byte[] {1});
+        } catch (Exception failure) { unsaved = failure; }
+        Exception cause = unsaved;
+        runner.runOnMainSync(() -> {
+            view.openNotification(Conversations.INSTANCE.sessionKey(PAIR, THREAD));
+            view.back();
+            screen.findViewWithTag("tab:machines").performClick();
+            view.live(pair -> new LiveView(LiveStatus.STOPPED, samples, null, new straps.message.StorageException("persistence failed", cause)));
+        });
+        check("machineStorage", cause instanceof java.io.IOException && ui(() -> shows(card, "Live data stopped. The phone could not save its state.")));
+        for (String opener : Arrays.asList("tab:machines", "machines")) {
+            boolean left = ui(() -> {
+                view.update(seed.history(first), true);
+                screen.findViewWithTag(opener).performClick();
+                view.clear();
+                return view.getScreen() == Screen.MESSAGES && !view.back();
+            });
+            check("machineLost", left);
+            runner.runOnMainSync(() -> view.setLocked(false));
+        }
+    }
+
+    private static boolean tab(View screen, String text, String description) {
+        Button button = screen.findViewWithTag("tab:messages");
+        return text.contentEquals(button.getText()) && description.contentEquals(button.getContentDescription());
     }
 
     private void checkConversation(Activity activity) throws Exception {

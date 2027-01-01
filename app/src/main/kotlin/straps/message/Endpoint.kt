@@ -8,6 +8,7 @@ import java.net.URL
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.HttpsURLConnection
 
@@ -100,10 +101,11 @@ data class ChatEntry(
 data class PairEntry(val label: String, val confirmed: Boolean, val pairing: Pairing, val routes: String?)
 data class History(
     val records: List<ChatEntry>, val threads: List<StoredThread>, val sessions: Map<String, Sessions>, val machineAge: Map<String, Long>,
-    val labels: Map<String, String>, val closed: List<StoredClosure>
+    val labels: Map<String, String>, val closed: List<StoredClosure>, val machines: Map<String, MachineInfo>
 )
 class Snapshot(val order: Long, val pairs: List<PairEntry>, val history: History)
 class Turn(val fresh: Set<String>, val changed: Boolean, val more: Boolean, val dropped: Int, val stale: Int, val error: Exception?)
+class StorageException(message: String, cause: Exception? = null) : IllegalStateException(message, cause)
 class RelayException(val status: Int) : Exception("relay HTTP status $status")
 object Prompts {
     private fun request(row: ChatEntry): String? = row.body.path("request").textValue()
@@ -163,6 +165,7 @@ class EndpointClient private constructor(
     private val routes = mutableMapOf<String, ReentrantLock>()
     private val unreported = mutableSetOf<String>()
     private val machine = mutableMapOf<String, Pair<Long, Long>>()
+    private val stats = ConcurrentHashMap<String, StatsSlot>()
     private var closed = false
     private var released = false
     private var taken = 0L
@@ -181,7 +184,7 @@ class EndpointClient private constructor(
         closed = true
         if (!released) { released = true; synchronized(active) { active.remove(store) } }
     }
-    private fun open() { check(!closed) { "client closed or persistence failed" } }
+    private fun open() { if (closed) throw StorageException("client closed or persistence failed") }
     private fun current(): ObjectNode { open(); return state ?: emptyState() }
     private fun emptyState(): ObjectNode = StrictJson.objectNode().put("v", 3).also { it.putArray("pairs") }
     private fun entries(node: ObjectNode = current()): List<ObjectNode> = (node.get("pairs") as ArrayNode).map { it as ObjectNode }
@@ -191,6 +194,7 @@ class EndpointClient private constructor(
     private fun describe(entry: ObjectNode): PairEntry = PairEntry(StrictJson.string(entry, "label"), entry.get("confirmed").booleanValue(),
         pairingOf(entry), entry.get("routes").takeUnless { it.isNull }?.let { StrictJson.text(it) })
     private fun paired(pair: String) = !closed && entries().any { pairingOf(it).pair == pair }
+    private fun <T> saved(work: () -> T): T = try { work() } catch (error: Exception) { throw StorageException("persistence failed", error) }
     private fun <T> stored(work: () -> T): T = try { work() } catch (error: Exception) { closed = true; throw error }
 
     @Synchronized fun pairs(): List<PairEntry> = entries().map(::describe)
@@ -247,6 +251,7 @@ class EndpointClient private constructor(
         stored { records.deletePair(pair) }
         unreported.remove(pair)
         machine.remove(pair)
+        stats.remove(pair)
     }
 
     private fun persist(next: ObjectNode) {
@@ -300,6 +305,48 @@ class EndpointClient private constructor(
         pair to runCatching { retryPair(pair) }.exceptionOrNull()?.let { it as? Exception ?: throw it }
     }
 
+    private fun statsSlot(pair: String) = stats.computeIfAbsent(pair) { StatsSlot() }
+
+    fun watch(pair: String, active: () -> Boolean): Watch {
+        val (pairing, mid, envelope) = synchronized(this) {
+            val old = current(); val entry = confirmedEntry(old, pair)
+            if (entry.has("pending")) return Watch.PENDING
+            val age = machineAge(pair) ?: return Watch.UNKNOWN
+            if (age >= UNSEEN_MS) return Watch.UNSEEN
+            if (!machineInfo(pair, saved { stored { records.sections() } }).live) return Watch.UNSUPPORTED
+            val count = entry.get("reserved").longValue()
+            if (count >= Chunk.MAX_SEQ) return Watch.LIMIT
+            if (!active()) return Watch.STOPPED
+            val time = now()
+            val record = StrictJson.objectNode().put("type", "machine.watch").put("id", identifier()).put("at", time).also { it.putObject("body") }
+            val reserved = old.deepCopy(); entryFor(reserved, pair).put("reserved", count + 1)
+            saved { persist(reserved) }
+            val pairing = pairingOf(entry)
+            val mid = identifier()
+            Triple(pairing, mid, Codec.encodeChunk(Codec.key(pairing.send.key), Context(pairing.pair, pairing.send.route, mid, "app-to-editor"),
+                Chunk(count + 1, time, identifier(), 1, 1, "[${StrictJson.line(record)}]")))
+        }
+        request(pairing, pairing.send, "POST", "/$mid", StrictJson.utf8(envelope))
+        return Watch.SENT
+    }
+
+    internal fun stats(pairing: Pairing): StatsRoute = object : StatsRoute {
+        private val held = statsSlot(pairing.pair)
+        override fun number() = held.number()
+        override fun list() = listing(request(pairing, pairing.receive, "GET", "/slots", accepted = setOf(200), limit = 4096).body).map { it.n to it.id }
+            .also { listed -> held.retain(listed.map { it.first }.toSet(), listed.map { it.second }.toSet()) }
+        override fun read(n: Int): StatsRead {
+            val (mid, section) = readSlot(pairing, n) ?: return StatsRead(null, false, null)
+            if (section == null) {
+                held.skip(n, mid)
+                return StatsRead(mid, false, null)
+            }
+            if (section.name == Sample.SECTION) return StatsRead(mid, true, held.offer(n, mid, section, now()))
+            held.release(n)
+            return StatsRead(mid, false, null)
+        }
+    }
+
     private fun retryPair(pair: String) {
         val old = current(); val entry = entryFor(old, pair); if (!entry.has("pending")) return
         val pairing = pairingOf(entry); val pending = objectField(entry, "pending")
@@ -314,15 +361,20 @@ class EndpointClient private constructor(
         val known = entries().associate { pairingOf(it).pair to it }
         val labels = known.mapValues { StrictJson.string(it.value, "label") }
         val unsent = known.mapValues { it.value.path("pending").path("record").path("id").textValue() }
+        val sections = stored { records.sections() }
         val rows = stored { records.records() }.filter { it.pair in known }.map { entry(it, labels.getValue(it.pair), it.outgoing && unsent[it.pair] == it.id) }
-        return History(rows, stored { records.threads() }.filter { it.pair in known }, stored { lists() }.filterKeys { it in known },
-            known.keys.mapNotNull { pair -> machineAge(pair)?.let { pair to it } }.toMap(), labels, stored { records.closed() }.filter { it.pair in known })
+        return History(rows, stored { records.threads() }.filter { it.pair in known }, lists(sections).filterKeys { it in known },
+            known.keys.mapNotNull { pair -> machineAge(pair)?.let { pair to it } }.toMap(), labels, stored { records.closed() }.filter { it.pair in known },
+            known.filterValues { it.get("confirmed").booleanValue() }.mapValues { machineInfo(it.key, sections) })
     }
 
     private fun entry(row: StoredRecord, label: String, pending: Boolean) = ChatEntry(row.pair, label, row.id, row.type, row.thread, row.at, row.receivedAt,
         StrictJson.tree(row.raw).get("body") as ObjectNode, row.outgoing, pending, row.unread)
 
-    private fun lists(): Map<String, Sessions> = records.sections().filter { it.name == "sessions" && it.raw != null }
+    private fun machineInfo(pair: String, sections: List<StoredSection>) =
+        sections.find { it.pair == pair && it.name == "machine" }?.raw?.let { MachineInfo.parse(StrictJson.tree(it)) } ?: MachineInfo.NONE
+
+    private fun lists(sections: List<StoredSection> = records.sections()): Map<String, Sessions> = sections.filter { it.name == "sessions" && it.raw != null }
         .associate { it.pair to Sessions.parse(StrictJson.tree(it.raw!!), it.sentAt) }
 
     @Synchronized fun alertOnce(pair: String, ids: Set<String>): Set<String> {
@@ -362,6 +414,16 @@ class EndpointClient private constructor(
         }
     }
 
+    private fun readSlot(pairing: Pairing, n: Int): Pair<String, Section?>? {
+        val read = request(pairing, pairing.receive, "GET", "/slots/$n", accepted = setOf(200, 204, 404))
+        if (read.status != 200) return null
+        val mid = runCatching { hex(read.header("message-id"), 32) }.getOrNull() ?: return null
+        return mid to runCatching {
+            require(read.header("content-type") == "application/octet-stream")
+            Codec.decodeSection(Codec.key(pairing.receive.key), Context(pairing.pair, pairing.receive.route, mid, "editor-to-app"), read.body.toString(Charsets.ISO_8859_1))
+        }.getOrNull()
+    }
+
     private fun slots(pair: String): Boolean {
         val pairing = synchronized(this) { pairingOf(confirmedEntry(current(), pair)) }
         val response = request(pairing, pairing.receive, "GET", "/slots", accepted = setOf(200, 404, 405), limit = 4096)
@@ -371,20 +433,16 @@ class EndpointClient private constructor(
             open()
             stored { records.sections().filter { it.pair == pair && it.slot != null }.map { it.slot to it.slotId }.toSet() to records.skipped(pair) }
         }
-        val key = Codec.key(pairing.receive.key)
-        val reads = listed.filter { (it.n to it.id) !in held && it.id !in passed }.map { slot ->
-            val read = request(pairing, pairing.receive, "GET", "/slots/${slot.n}", accepted = setOf(200, 204, 404))
-            if (read.status != 200) SlotRead(slot, null, null) else runCatching {
-                val mid = hex(read.header("message-id"), 32)
-                require(read.header("content-type") == "application/octet-stream")
-                val section = Codec.decodeSection(key, Context(pairing.pair, pairing.receive.route, mid, "editor-to-app"), read.body.toString(Charsets.ISO_8859_1))
-                if (section.name == "sessions") Sessions.parse(section.body, section.sentAt)
-                SlotRead(slot, mid, section)
-            }.getOrElse { SlotRead(slot, null, null) }
+        val live = statsSlot(pair)
+        val reads = listed.filter { (it.n to it.id) !in held && it.id !in passed && !live.known(it.n, it.id) }.map { slot ->
+            val (mid, section) = readSlot(pairing, slot.n)?.takeIf { (_, section) ->
+                section != null && (section.name != "sessions" || runCatching { Sessions.parse(section.body, section.sentAt) }.isSuccess)
+            } ?: (null to null)
+            SlotRead(slot, mid, section)
         }
         return synchronized(this) {
             if (!paired(pair)) return false
-            val live = listed.map { it.id }.toSet() + reads.mapNotNull { it.mid }
+            val current = listed.map { it.id }.toSet() + reads.mapNotNull { it.mid }
             val unseen = unseenMinutes(pair)
             var changed = false
             stored {
@@ -392,15 +450,29 @@ class EndpointClient private constructor(
                     val before = records.skipped(pair)
                     val skipped = before.toMutableSet()
                     for (read in reads) {
-                        if (read.mid != null && read.section != null && accept(pair, read.slot.n, read.mid, read.section)) changed = true
-                        else skipped.addAll(listOfNotNull(read.slot.id, read.mid))
+                        val n = read.slot.n
+                        if (read.mid == null || read.section == null) {
+                            val kept = records.sections().any { it.pair == pair && it.slot == n }
+                            if (kept) live.release(n)
+                            if (kept || !live.skip(n, read.slot.id)) skipped.add(read.slot.id)
+                        } else if (read.section.name == Sample.SECTION) {
+                            live.offer(n, read.mid, read.section, now())
+                            if (vacate(pair, n)) changed = true
+                        } else {
+                            live.release(n)
+                            if (accept(pair, n, read.mid, read.section)) changed = true else skipped.addAll(listOf(read.slot.id, read.mid))
+                        }
                     }
+                    for (section in records.sections()) if (section.pair == pair && listed.any { it.n == section.slot && it.id == section.slotId }) live.release(section.slot!!)
+                    val fetched = reads.map { it.slot.n }.toSet()
+                    for (slot in listed) if (slot.n !in fetched && live.known(slot.n, slot.id) && vacate(pair, slot.n)) changed = true
                     val numbers = listed.map { it.n }.toSet()
+                    live.retain(numbers, current)
                     for (section in records.sections()) if (section.pair == pair && section.slot != null && section.slot !in numbers) {
                         records.putSection(vacated(section))
                         if (section.name != "sessions") changed = true
                     }
-                    skipped.retainAll(live)
+                    skipped.retainAll(current)
                     if (skipped != before) records.replaceSkipped(pair, skipped)
                 }
             }
@@ -411,6 +483,12 @@ class EndpointClient private constructor(
     }
 
     private fun vacated(section: StoredSection) = section.copy(slot = null, slotId = null, raw = section.raw.takeIf { section.name == "sessions" })
+
+    private fun vacate(pair: String, slot: Int): Boolean {
+        val taken = records.sections().filter { it.pair == pair && it.slot == slot }
+        taken.forEach { records.putSection(vacated(it)) }
+        return taken.any { it.name != "sessions" }
+    }
 
     private fun withdraw(pair: String, sessions: Sessions, prompts: List<StoredRecord>) {
         val listed = sessions.items.filter { it.open != null }.associateBy { it.thread }

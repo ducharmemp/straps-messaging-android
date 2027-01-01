@@ -729,6 +729,7 @@ class PairingTest {
         val requests: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
         val readTimeouts: MutableList<Int> = java.util.Collections.synchronizedList(mutableListOf())
         var slotStatus: Int? = null
+        var afterResponse: (String) -> Unit = {}
         var readStatus: Int? = null
         var slotHeaders: Map<String, List<String>>? = null
         var listing: String? = null
@@ -806,7 +807,10 @@ class PairingTest {
                 }
             }
             override fun getHeaderFields() = headers
-            override fun getInputStream(): java.io.InputStream = reply.inputStream()
+            override fun getInputStream(): java.io.InputStream {
+                afterResponse("$requestMethod ${url.path.substringAfter(route)}")
+                return reply.inputStream()
+            }
             override fun connect() = Unit
             override fun disconnect() = Unit
             override fun usingProxy() = false

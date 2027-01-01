@@ -33,7 +33,7 @@ class ConversationsTest {
         SessionItem(thread, title, status, asOf, parent, open)
     private fun listed(items: List<SessionItem>, cut: Long, sentAt: Long = now + 1) = Sessions(items, cut, sentAt)
     private fun history(rows: List<ChatEntry>, sessions: Sessions? = null, threads: List<StoredThread> = emptyList(), machineAge: Long? = null, closed: List<StoredClosure> = emptyList()) =
-        History(rows, threads, sessions?.let { mapOf(pair to it) }.orEmpty(), machineAge?.let { mapOf(pair to it) }.orEmpty(), mapOf(pair to "A"), closed)
+        History(rows, threads, sessions?.let { mapOf(pair to it) }.orEmpty(), machineAge?.let { mapOf(pair to it) }.orEmpty(), mapOf(pair to "A"), closed, emptyMap())
     private fun group(rows: List<ChatEntry>, sessions: Sessions? = null, threads: List<StoredThread> = emptyList(), machineAge: Long? = null, closed: List<StoredClosure> = emptyList()) =
         Conversations.group(history(rows, sessions, threads, machineAge, closed))
     private val key = Conversations.sessionKey(pair, thread)
